@@ -76,22 +76,26 @@
               right: 0;
               top:0 ;
               z-index: 520;
-              width: 350px;
+              width: min(350px, 100vw);
               height: 100%;
+              box-sizing: border-box;
+              overflow-y: auto;
               background-color: rgba(61,72,105,0.8);
-              display: block;
+              display: grid;
+              grid-template-columns: 1fr 1fr;
+              grid-template-rows: auto auto auto auto minmax(70px, 1fr) auto auto;
             `,
           },
           children: [
-            self.createNode({ tagName: "hr" }),
+            self.createNode({ tagName: "hr", obj: { style: "grid-column: 1 / -1; width: 100%" } }),
             self.createNode({
               tagName: "h1",
               text: "东大抢课脚本",
               obj: {
-                style: "color: #c7e6e6; text-align: center",
+                style: "grid-column: 1 / -1; color: #c7e6e6; text-align: center; margin: 10px 0",
               },
             }),
-            self.createNode({ tagName: "hr" }),
+            self.createNode({ tagName: "hr", obj: { style: "grid-column: 1 / -1; width: 100%" } }),
             self.createNode({
               tagName: "input",
               obj: {
@@ -99,6 +103,7 @@
                 class: "el-input__inner",
                 style: `
                   width: 96%;
+                  grid-column: 1 / -1;
                   margin-left: 2%;
                   height: 30px
                 `,
@@ -116,7 +121,8 @@
                   overflow: auto;
                   margin: 10px;
                   border:1px solid white;
-                  height: 75%
+                  grid-column: 1 / -1;
+                  min-height: 0
                 `,
               },
             }),
@@ -126,10 +132,8 @@
                 id: "seu-enroll-button",
                 class: "el-button el-button--primary el-button--small is-round",
                 style: `
-                  margin: 20px;
-                  position: absolute;
-                  right:50%;
-                  bottom:5%
+                  margin: 6px 14px;
+                  justify-self: end;
                 `,
               },
               text: "一键抢课",
@@ -146,9 +150,7 @@
                   if (isRunning) {
                     return;
                   }
-                  isRunning = true;
-                  methods.updateUIState();
-                  methods.enroll();
+                  await methods.enroll();
                 },
               },
             }),
@@ -160,10 +162,8 @@
                   isRunning ? "danger" : "info"
                 } el-button--small is-round`,
                 style: `
-                  margin: 20px;
-                  position: absolute;
-                  right:20%;
-                  bottom:5%
+                  margin: 6px 14px;
+                  justify-self: start;
                 `,
               },
               text: isRunning ? "停止抢课" : "更多设置",
@@ -182,12 +182,10 @@
               tagName: "div",
               obj: {
                 style: `
-                      margin: 20px;
-                      position: absolute;
-                      right:2%;
-                      bottom:1%;
+                      grid-column: 1 / -1;
+                      margin: 0 18px 10px;
                       color: white;
-                      float: right
+                      justify-self: end;
                   `,
               },
               text: "ver" + version.join("."),
@@ -202,7 +200,8 @@
     self.reloadList = () => {
       let list_wrap = document.querySelector("#seu-panel #seu-list-wrap");
       list_wrap.innerHTML = "";
-      if (JSON.stringify(enrollDict) === "{}") {
+      const keys = Object.keys(enrollDict).filter(key => enrollDict[key].courseBatch === batchId());
+      if (!keys.length) {
         list_wrap.innerHTML =
           "<h3 style='text-align: center;color:lightblue;margin-top: 50%'>还未选择课程</h3>";
       } else {
@@ -232,13 +231,7 @@
                 <th style="text-align:center;width: 30%">操作</th>
               `,
               }),
-              ...Object.keys(enrollDict)
-                .filter(
-                  (key) =>
-                    enrollDict[key].courseBatch ===
-                    grablessonsVue.lcParam.currentBatch.code
-                )
-                .map((key) => {
+              ...keys.map((key) => {
                   return self.createNode({
                     tagName: "tr",
                     obj: {
@@ -376,10 +369,12 @@
           class: "seu-temp",
           style: `
             position: fixed;
-            left: ${width ? 50 - 0.5 * width : 30}%;
-            top: ${height ? 50 - 0.5 * height : 30}%;
-            width: ${width || 40}%;
-            height: ${height || 40}%;
+            left: 50%;
+            top: 50%;
+            transform: translate(-50%, -50%);
+            width: min(94vw, max(390px, ${width || 40}%));
+            min-height: min(90vh, ${height || 40}%);
+            max-height: 90vh;
             z-index: 2021;
             background-color: white;
             border-radius: 30px;
@@ -403,10 +398,8 @@
             tagName: "div",
             obj: {
               style: `
-                position: absolute;
                 width: 80%;
-                left: 10%;
-                bottom: 10%;
+                margin: 24px auto;
                 display: flex;
                 justify-content: space-between;
                 align-items: center;

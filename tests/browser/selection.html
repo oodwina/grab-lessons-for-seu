@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>选课助手 · 本地联调</title>
+<style>
+  * {box-sizing: border-box}
+  body {margin:0; font:14px/1.55 "Microsoft Yahei",sans-serif; color:#203646; background:#f2f6fa}
+  main {margin:24px 380px 20px 90px; max-width:850px}
+  header {color:#03665d; font-weight:700; font-size:13px}
+  main h1 {font-size:24px; margin:6px 0}
+  main p {margin:6px 0 14px; color:#516271}
+  section, details {background:white; border:1px solid #d5e1ec; margin:14px 0; border-radius:9px; padding:14px 18px}
+  summary {cursor:pointer; font-weight:bold}
+  .card-item {display:flex; align-items:center; justify-content:space-between; padding-top:11px; border-top:1px solid #e8edf2; margin-top:10px}
+  button,select {padding:6px 11px; margin:3px 1px; background:white; color:#243a51; border:1px solid #bbccdc; border-radius:6px; cursor:pointer}
+  .is-round {border-radius:20px}
+  .el-button--primary {background:#176fc3; color:white; border-color:#176fc3}
+  .el-button--danger {background:#bd332b; color:white; border-color:#bd332b}
+  button:disabled {opacity:.55; cursor:default}
+  output {display:block; font-weight:bold; color:#085d53; margin:6px 0}
+  ol {font:13px/1.75 Consolas,"Microsoft Yahei",monospace; max-height:180px; overflow-y:auto; margin-bottom:0; padding-left:32px}
+  #notice {min-height:24px}
+  @media (max-width:850px){main{margin:18px 15px 10px 80px}.card-item{flex-wrap:wrap}}
+</style>
+<main>
+  <header>本地测试 · 已隔离校园网请求</header>
+  <h1>停止与恢复测试</h1>
+  <p>添加教学班，在助手中开始、停止，再次开始。下方记录每次模拟请求。刷新页面可检查恢复行为。</p>
+  <div id="xsxkapp">
+    <details class="el-collapse-item" open>
+      <summary class="el-collapse-item__header">课程号: B15M0140　测试课程　3 个教学班</summary>
+      <div class="el-collapse-item__wrap"><div class="el-collapse-item__content">
+        <div class="card-list course-jxb el-row"></div>
+      </div></div>
+    </details>
+  </div>
+  <section>
+    <label>模拟响应
+      <select id="mode">
+        <option value="queue">仅入队</option>
+        <option value="slow">延迟 50 秒入队</option>
+        <option value="success">入队后推送成功</option>
+        <option value="confirm">301 二次确认后入队</option>
+        <option value="error">已选查询失败</option>
+        <option value="network">提交时网络中断</option>
+      </select>
+    </label>
+    <button id="late">推送上次成功</button>
+    <button id="other">模拟退课推送</button>
+    <button id="selected">仅更新已选列表</button>
+    <button id="switch">切换 21 班可选状态</button>
+    <button id="clear">重置测试页</button>
+    <div id="notice" role="status"></div>
+  </section>
+  <section>
+    <output id="counts"></output>
+    <ol id="events" aria-label="模拟请求记录"></ol>
+  </section>
+</main>
+<script src="/selection.js"></script>
+<script src="/helper.user.js"></script>
+</html>

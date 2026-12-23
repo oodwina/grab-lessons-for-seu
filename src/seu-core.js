@@ -3,7 +3,10 @@ function createSeuCore() {
   const codeOf = value => String(value ?? '');
   const terminal = state => ['success', 'failed', 'cancelled'].includes(state);
   const keyOf = course => `${course.courseBatch}:${course.classID}`;
-  const pending = state => ['submitting', 'queued', 'unknown'].includes(state);
+  const manualStop = 'manual-stop';
+  const resumable = state => state === 'paused' || state === 'unknown';
+  const pending = state => state === 'submitting' || state === 'queued' || resumable(state);
+  const savedState = state => state === 'paused' ? 'paused' : pending(state) ? 'unknown' : 'ready';
 
   function groupSize(value) {
     const parsed = Number(value);
@@ -41,25 +44,33 @@ function createSeuCore() {
     return null;
   }
 
-  function containsClass(rows, classID) {
+  function selectedIds(rows, ids = new Set()) {
     if (!Array.isArray(rows)) throw new Error('已选课程响应结构变化，请在官网核实结果');
-    return rows.some(row => String(row.JXBID ?? '') === String(classID) ||
-      (Array.isArray(row.tcList) && containsClass(row.tcList, classID)));
+    for (const row of rows) {
+      const id = codeOf(row?.JXBID).trim();
+      if (id) ids.add(id);
+      if (Array.isArray(row?.tcList) && row.tcList.length) selectedIds(row.tcList, ids);
+      else if (!id) throw new Error('已选课程缺少教学班编号，已停止提交，请在官网核实结果');
+    }
+    return ids;
   }
+
+  function containsClass(rows, classID) { return selectedIds(rows).has(String(classID)); }
 
   class Ledger {
     constructor(onChange = () => {}) { this.records = new Map(); this.onChange = onChange; }
-    start(course) {
+    start(course, retry = false) {
       const key = keyOf(course);
       const old = this.records.get(key);
-      if (old && pending(old.state)) return null;
+      if (old && pending(old.state) && !(retry && resumable(old.state))) return null;
       const record = { course, state: 'submitting', message: '正在提交', listeners: new Set() };
       this.records.set(key, record);
       this.change(record, 'submitting', record.message);
       return record;
     }
     restore(course) {
-      const record = { course, state: 'unknown', message: '上次提交结果待核实', listeners: new Set() };
+      const state = course.status === 'paused' ? 'paused' : 'unknown';
+      const record = { course, state, message: course.message || '', listeners: new Set() };
       this.records.set(keyOf(course), record);
       return record;
     }
@@ -98,15 +109,20 @@ function createSeuCore() {
     }
   }
 
-  async function attempt({ course, ledger, submit, confirm, verify, signal, timeoutMs = 20000 }) {
+  async function attempt({ course, ledger, submit, confirm, verify, signal, retry = false, timeoutMs = 20000 }) {
     if (signal?.aborted) return 'cancelled';
-    const record = ledger.start(course);
-    if (!record) return 'unknown'; // Never replay an unresolved submission.
+    const record = ledger.start(course, retry);
+    if (!record) return 'unknown';
+    const unresolved = message => {
+      if (signal?.reason === manualStop) ledger.change(record, 'paused', '已暂停，再次开始时先核对官网已选课程');
+      else ledger.change(record, 'unknown', message || '提交结果待核实，请查看官网已选课程');
+    };
     try {
       let response = await submit({ clazzType: course.courseType, clazzId: course.classID, secretVal: course.secretVal });
       if (terminal(record.state)) return record.state;
       if (codeOf(response?.code) === '301') {
         const confirmed = signal?.aborted ? false : await untilStopped(confirm(response.msg || '此课程需要再次确认'), signal);
+        if (terminal(record.state)) return record.state;
         if (!confirmed) {
           ledger.change(record, 'cancelled', '已取消二次确认');
           return record.state;
@@ -129,10 +145,11 @@ function createSeuCore() {
         ledger.change(record, 'success', '已在官方已选课程记录中确认');
         return record.state;
       }
-      ledger.change(record, 'unknown', '结果待核实：停止重复提交，请查看官网已选课程');
+      unresolved();
     } catch (error) {
-      // Timeout/abort/invalid JSON after POST does not prove that the server rejected it.
-      if (!terminal(record.state)) ledger.change(record, error?.definitive ? 'failed' : 'unknown', error?.message || '网络中断，提交结果待核实');
+      // A rejected verification query says nothing about an earlier accepted POST.
+      if (record.state === 'submitting' && error?.definitive) ledger.change(record, 'failed', error.message);
+      else if (!terminal(record.state)) unresolved(error?.message);
     }
     return record.state;
   }
@@ -158,7 +175,7 @@ function createSeuCore() {
     });
   }
 
-  async function run({ getCourses, send, mode, interval, signal, sleep = delay }) {
+  async function run({ getCourses, send, mode, interval, signal, retries = new Set(), sleep = delay }) {
     const active = new Map();
     let rounds = 0;
     let failed = false, failure;
@@ -167,7 +184,8 @@ function createSeuCore() {
     const limit = mode.isCyclic ? (mode.cycleCount > 0 ? mode.cycleCount : Infinity) : 1;
     try {
       while (!signal.aborted && !failed && rounds++ < limit) {
-        const courses = getCourses().filter(c => !pending(c.status) && c.status !== 'cancelled');
+        const courses = getCourses().filter(c => c.status !== 'cancelled' && c.status !== 'success' &&
+          (!pending(c.status) || (resumable(c.status) && retries.has(c))));
         if (!courses.length) break;
         for (let i = 0; i < courses.length && !signal.aborted && !failed; i += width) {
           const batch = [];
@@ -178,7 +196,11 @@ function createSeuCore() {
             while (active.size >= width && !signal.aborted && !failed) await Promise.race(active.values());
             if (signal.aborted || failed) break;
             // Observe async failures immediately, even while the scheduler sleeps.
-            const task = Promise.resolve().then(() => signal.aborted || failed ? undefined : send(course))
+            const task = Promise.resolve().then(() => {
+              // A late result may have settled this course while another group ran.
+              if (signal.aborted || failed || course.status === 'success') return;
+              return send(course, retries.delete(course));
+            })
               .catch(error => { if (!failed) failure = error; failed = true; })
               .finally(() => active.delete(key));
             active.set(key, task);
@@ -204,13 +226,13 @@ function createSeuCore() {
       const clean = { ...course };
       delete clean.secretVal;
       delete clean.token;
-      clean.status = pending(clean.status) ? 'unknown' : 'ready';
+      clean.status = savedState(clean.status);
       clean.message = ''; // Do not persist server messages.
       cleanCourses[key] = clean;
     }
     return { version: 350, enrollDict: cleanCourses, settings: cleanSettings };
   }
 
-  return { codeOf, pending, keyOf, groupSize, intervalMs, parseCodes, findCourse, containsClass, Ledger, attempt, delay, run, serializable };
+  return { codeOf, manualStop, pending, savedState, keyOf, groupSize, intervalMs, parseCodes, findCourse, selectedIds, containsClass, Ledger, attempt, delay, untilStopped, run, serializable };
 }
 if (typeof module !== 'undefined' && module.exports) module.exports = createSeuCore();

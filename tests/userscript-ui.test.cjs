@@ -10,7 +10,7 @@ const teacher = { JXBID: 'fixture-class', KXH: '01', KCM: '测试课程', SKJS: 
 // Teaching-class ancestry and bracket spacing verified against the live page.
 const card = '<div class="el-card jxb-card is-hover-shadow"><div class="el-card__body"><div class="card-item"><div class="one-row"><span>[01  ]</span>测试教师</div><div class="el-row"><button class="el-button el-button--primary el-button--mini is-round">选择</button></div></div></div></div>';
 
-async function fixture(layout = 'mobile', stored, strategy = 'success') {
+async function fixture(layout = 'mobile', stored, strategy = 'success', prepare = () => {}, source = script) {
   const markup = layout === 'mobile'
     ? `<div class="el-collapse-item"><div class="el-collapse-item__header">课程号: B09P0001</div>${card}</div>`
     : `<table><tbody><tr class="el-table__row expanded"><td><span>B09P0001</span></td></tr><tr><td class="el-table__expanded-cell">${card}</td></tr></tbody></table>`;
@@ -39,10 +39,112 @@ async function fixture(layout = 'mobile', stored, strategy = 'success') {
     throw new Error(`Unexpected route: ${new URL(url).pathname}`);
   };
   w.localStorage.setItem('july', stored ?? JSON.stringify({ settings: { announcement: { hasRead: true } } }));
-  await w.eval(script);
+  prepare(w);
+  await w.eval(source);
   await sleep(10);
   return { dom, w, calls, messages, officialMessages: () => officialMessages };
 }
+
+function storedCourse(status, extra = {}) {
+  return {
+    classID: teacher.JXBID, courseBatch: 'fixture-batch', courseType: 'TJKC',
+    courseName: teacher.KCM, status, ...extra,
+  };
+}
+function saved(enrollDict, mode = {}) {
+  return JSON.stringify({ enrollDict, settings: { mode: { enableSearch: false, ...mode }, announcement: { hasRead: true } } });
+}
+const start = f => f.w.document.getElementById('seu-enroll-button').click();
+const stop = f => f.w.document.getElementById('seu-settings-stop-button').click();
+const listText = f => f.w.document.getElementById('seu-list-wrap').textContent;
+const response = data => ({ ok: true, json: async () => ({ code: 200, data }) });
+function pushResult(w, socket = w.grablessonsVue.sock, clazzId = teacher.JXBID) {
+  socket.dispatchEvent(new w.MessageEvent('message', { data: JSON.stringify({ code: '200', data: { operationType: '1', clazzId } }) }));
+}
+
+const baseline = fs.readFileSync(path.join(__dirname, '../东南大学抢课助手修改版-3.5.0.user.js'), 'utf8');
+
+// Run both generated userscripts against identical page data and local-only routes.
+async function trace(source, scenario) {
+  const timers = [];
+  const f = await fixture('desktop', saved({}, { isCyclic: false }), 'queued', w => {
+    w.axios.defaults.timeout = 60000;
+    const timer = w.setTimeout.bind(w);
+    w.setTimeout = (fn, ms, ...args) => {
+      if (ms >= 10000) timers.push(ms);
+      return timer(fn, scenario === 'timeout' && ms === 20000 ? 1 : ms, ...args);
+    };
+  }, source);
+  try {
+    const vue = f.w.grablessonsVue;
+    const fetch = f.w.fetch;
+    let confirms = 0;
+    vue.$confirm = async () => { confirms++; };
+    f.w.fetch = async (url, options) => {
+      const result = await fetch(url, options);
+      if (scenario === 'selected' && url.endsWith('/select')) return response([{ JXBID: teacher.JXBID }]);
+      if (scenario === 'confirm' && url.endsWith('/add') && !new URLSearchParams(options.body).has('isConfirm')) {
+        return { ok: true, json: async () => ({ code: '301', msg: '再次确认' }) };
+      }
+      return result;
+    };
+    f.w.document.querySelector('.add-course-button').click();
+    if (scenario === 'menu') {
+      vue.menuData.menuList.push({ teachingClassType: 'FANKC' });
+      vue.teachingClassType = 'FANKC';
+      Object.assign(vue.courseList[0].tcList[0], { SFYX: '1', secretVal: 'different' });
+    }
+    if (scenario === 'batch') Object.assign(vue.lcParam.currentBatch, { canSelect: '0', needConfirm: '1', isConfirmed: '0' });
+    if (scenario === 'timeout') vue.courseList[0].tcList[0].SFYX = '1';
+    start(f);
+    await sleep(30);
+    const first = listText(f);
+    if (scenario === 'restart') {
+      stop(f);
+      await sleep(15);
+      start(f);
+      await sleep(1100);
+    } else if (scenario === 'success') {
+      pushResult(f.w);
+    }
+    return {
+      first, last: listText(f), confirms, timers,
+      requests: f.calls.map(({ method, path, body, headers }) => ({ method, path, body, headers: { ...headers } })),
+    };
+  } finally { f.dom.window.close(); }
+}
+
+for (const scenario of ['success', 'confirm', 'selected', 'menu', 'batch', 'timeout']) {
+  test('对比 3.5.0 的请求、超时与结果处理 / ' + scenario, async () => {
+    const old = await trace(baseline, scenario);
+    const current = await trace(script, scenario);
+    assert.deepEqual(current, old);
+    const adds = current.requests.filter(r => r.path.endsWith('/add'));
+    assert.equal(adds.length, scenario === 'selected' ? 0 : scenario === 'confirm' ? 2 : 1);
+    assert.equal(current.timers.filter(t => t === 15000).length, current.requests.length);
+    if (scenario === 'confirm') {
+      assert.equal(current.confirms, 1);
+      assert.equal(new URLSearchParams(adds[1].body).get('isConfirm'), '1');
+    }
+    if (scenario === 'timeout') {
+      assert.ok(current.timers.includes(20000));
+      assert.match(current.last, /待核实/);
+    }
+    if (scenario === 'success') assert.match(current.last, /还未选择课程/);
+  });
+}
+
+test('对比 3.5.0 手动停止后重启，未选的课程只在修复版恢复发送', async () => {
+  const [old, current] = await Promise.all([trace(baseline, 'restart'), trace(script, 'restart')]);
+  assert.match(old.first, /排队中/);
+  assert.equal(old.first, current.first);
+  assert.match(old.last, /待核实/);
+  assert.match(current.last, /排队中/);
+  assert.equal(old.requests.length, 3);
+  assert.equal(current.requests.length, 4);
+  assert.deepEqual(current.requests.slice(0, 3), old.requests);
+  assert.deepEqual(current.requests[3], old.requests[1]);
+});
 
 for (const layout of ['mobile', 'desktop']) test(`${layout}：原面板挂载，教学班添加按钮幂等且正确绑定`, async () => {
   const f = await fixture(layout);
@@ -80,7 +182,7 @@ test('实际生成文件：发送正确请求，只在最终推送后移除课�
   } finally { f.dom.window.close(); }
 });
 
-test('生成文件：只有入队响应时保留课程，停止后重新开始也不补发', async () => {
+test('生成文件：排队中手动停止，再点开始会先查已选，再恢复未选课程', async () => {
   const f = await fixture('mobile', undefined, 'queued');
   try {
     f.w.document.querySelector('.add-course-button').click();
@@ -89,10 +191,265 @@ test('生成文件：只有入队响应时保留课程，停止后重新开始�
     assert.match(f.w.document.getElementById('seu-list-wrap').textContent, /排队中/);
     f.w.document.getElementById('seu-settings-stop-button').click();
     await sleep(20);
-    assert.match(f.w.document.getElementById('seu-list-wrap').textContent, /待核实/);
+    assert.match(f.w.document.getElementById('seu-list-wrap').textContent, /已暂停/);
+    assert.equal(f.w.document.getElementById('seu-enroll-button').disabled, false);
+    assert.equal(f.calls.length, 2);
     f.w.document.getElementById('seu-enroll-button').click();
+    await sleep(1150);
+    assert.deepEqual(f.calls.map(c => c.path), [
+      '/xsxk/elective/select', '/xsxk/elective/clazz/add',
+      '/xsxk/elective/select', '/xsxk/elective/clazz/add',
+    ]);
+    assert.match(f.w.document.getElementById('seu-list-wrap').textContent, /排队中/);
+    f.w.document.getElementById('seu-settings-stop-button').click();
     await sleep(20);
-    assert.equal(f.calls.filter(c => c.path.endsWith('/clazz/add')).length, 1);
+    assert.match(f.w.document.getElementById('seu-list-wrap').textContent, /已暂停/);
+    assert.ok(!f.messages.some(m => /待核实|AbortError/.test(m.message)));
+  } finally { f.dom.window.close(); }
+});
+
+test('刷新后分组恢复，已选教学班跳过，只有未选的教学班重新提交', async () => {
+  const stored = saved({
+    B09P000101: storedCourse('paused'),
+    B09P000102: storedCourse('paused', { classID: 'class-2' }),
+  }, { isGrouped: true, isAsync: true, groupSize: 2 });
+  const f = await fixture('desktop', stored, 'queued', w => {
+    w.grablessonsVue.courseList[0].tcList.push({ ...teacher, JXBID: 'class-2', KXH: '02' });
+  });
+  try {
+    const fetch = f.w.fetch;
+    f.w.fetch = async (url, options) => {
+      const result = await fetch(url, options);
+      return url.endsWith('/select') ? response([{ tcList: [{ JXBID: teacher.JXBID }] }]) : result;
+    };
+    start(f);
+    await sleep(25);
+    assert.deepEqual(f.calls.filter(c => c.path.endsWith('/add')).map(c => new URLSearchParams(c.body).get('clazzId')), ['class-2']);
+    assert.equal(JSON.parse(f.w.localStorage.getItem('july')).enrollDict.B09P000101, undefined);
+    stop(f);
+    await sleep(15);
+    assert.equal(JSON.parse(f.w.localStorage.getItem('july')).enrollDict.B09P000102.status, 'paused');
+  } finally { f.dom.window.close(); }
+});
+
+test('手动停止正在发送的请求，立即重启时的迟到成功阻止再次发送', async () => {
+  const f = await fixture();
+  try {
+    const fetch = f.w.fetch;
+    let submissions = 0;
+    f.w.fetch = (url, options) => {
+      if (!url.endsWith('/add')) return fetch(url, options);
+      submissions++;
+      return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+    };
+    f.w.document.querySelector('.add-course-button').click();
+    start(f);
+    await sleep(20);
+    stop(f);
+    await sleep(20);
+    assert.match(listText(f), /已暂停/);
+    start(f);
+    pushResult(f.w);
+    await sleep(1100);
+    assert.match(listText(f), /还未选择课程/);
+    assert.equal(submissions, 1);
+    assert.equal(f.w.document.getElementById('seu-enroll-button').disabled, false);
+  } finally { f.dom.window.close(); }
+});
+
+test('旧版待核实可取消或确认恢复，确认后再查一次已选', async () => {
+  const f = await fixture('mobile', saved({ B09P000101: storedCourse('unknown') }), 'queued');
+  try {
+    let confirms = 0;
+    f.w.grablessonsVue.$confirm = async () => { if (++confirms === 1) throw new Error('cancel'); };
+    start(f);
+    await sleep(15);
+    assert.match(listText(f), /待核实/);
+    assert.equal(f.calls.length, 1);
+    start(f);
+    await sleep(20);
+    assert.equal(confirms, 2);
+    assert.deepEqual(f.calls.map(c => c.path.split('/').at(-1)), ['select', 'select', 'select', 'add']);
+    assert.match(listText(f), /排队中/);
+    stop(f);
+    await sleep(10);
+  } finally { f.dom.window.close(); }
+});
+
+test('重新开始核验时再次停止、查询异常或已选列表缺少教学班编号，均不发送', async () => {
+  const f = await fixture('mobile', saved({ B09P000101: storedCourse('paused') }), 'queued');
+  try {
+    const paths = [];
+    f.w.fetch = async (url, options) => {
+      paths.push(new URL(url).pathname);
+      if (paths.length === 1) return new Promise((_, reject) => options.signal.addEventListener('abort', () => reject(options.signal.reason)));
+      if (paths.length === 2) return { ok: false, status: 503 };
+      return response([{ KXH: '01' }]);
+    };
+    start(f);
+    stop(f);
+    await sleep(10);
+    assert.equal(f.messages.length, 0);
+    for (let i = 0; i < 2; i++) {
+      start(f);
+      await sleep(10);
+      assert.match(listText(f), /已暂停/);
+    }
+    assert.deepEqual(paths, Array(3).fill('/xsxk/elective/select'));
+    assert.ok(f.messages.some(m => m.message.includes('503')));
+    assert.ok(f.messages.some(m => m.message.includes('教学班编号')));
+  } finally { f.dom.window.close(); }
+});
+
+test('官网推送连接清空或替换时，旧连接不能提交或结算新请求', async () => {
+  const f = await fixture('mobile', undefined, 'queued');
+  try {
+    const vue = f.w.grablessonsVue;
+    const old = vue.sock;
+    f.w.document.querySelector('.add-course-button').click();
+    vue.sock = null;
+    start(f);
+    await sleep(20);
+    assert.equal(f.calls.filter(c => c.path.endsWith('/add')).length, 0);
+    assert.ok(f.messages.some(m => m.message.includes('连接未就绪')));
+    vue.sock = Object.assign(new f.w.EventTarget(), { readyState: 1 });
+    start(f);
+    await sleep(20);
+    assert.equal(f.calls.filter(c => c.path.endsWith('/add')).length, 1);
+    pushResult(f.w, old);
+    assert.match(listText(f), /排队中/);
+    pushResult(f.w);
+    assert.match(listText(f), /还未选择课程/);
+    stop(f);
+    await sleep(10);
+  } finally { f.dom.window.close(); }
+});
+
+test('官网二次确认期间切换轮次，阻止第二次请求', async () => {
+  const f = await fixture('desktop', undefined, 'queued');
+  try {
+    const fetch = f.w.fetch;
+    f.w.fetch = async (url, options) => {
+      const result = await fetch(url, options);
+      return url.endsWith('/add') ? { ok: true, json: async () => ({ code: '301' }) } : result;
+    };
+    f.w.grablessonsVue.$confirm = async () => { f.w.grablessonsVue.lcParam.currentBatch.code = 'new-batch'; };
+    f.w.document.querySelector('.add-course-button').click();
+    start(f);
+    await sleep(20);
+    assert.equal(f.calls.filter(c => c.path.endsWith('/add')).length, 1);
+    assert.ok(f.messages.some(m => /轮次已变化/.test(m.message)));
+    assert.match(listText(f), /还未选择课程/);
+  } finally { f.dom.window.close(); }
+});
+
+test('官网菜单晚于助手加载，恢复时只使用同一轮次和教学班的新凭据', async () => {
+  const f = await fixture('desktop', saved({ B09P000101: storedCourse('paused') }), 'queued', w => {
+    w.grablessonsVue.menuData.menuList = [];
+  });
+  try {
+    f.w.grablessonsVue.menuData.menuList.push({ teachingClassType: 'TJKC' });
+    start(f);
+    await sleep(20);
+    const add = f.calls.find(c => c.path.endsWith('/add'));
+    assert.equal(new URLSearchParams(add.body).get('secretVal'), teacher.secretVal);
+    assert.doesNotMatch(f.w.localStorage.getItem('july'), /fixture-secret|fixture-token/);
+    stop(f);
+    await sleep(10);
+  } finally { f.dom.window.close(); }
+});
+
+test('切换菜单和页面 SFYX 缓存不影响提交，保留添加时的类别与凭据', async () => {
+  const f = await fixture('mobile', undefined, 'queued');
+  try {
+    const course = f.w.grablessonsVue.courseList[0];
+    const current = course.tcList[0];
+    f.w.document.querySelector('.add-course-button').click();
+    f.w.grablessonsVue.menuData.menuList.push({ teachingClassType: 'FANKC' });
+    f.w.grablessonsVue.teachingClassType = 'FANKC';
+    current.SFYX = '1';
+    course.SFYX = '1';
+    current.secretVal = 'fresh-class-value';
+    start(f);
+    await sleep(15);
+    assert.match(listText(f), /排队中/);
+    const add = f.calls.find(c => c.path.endsWith('/add'));
+    assert.equal(new URLSearchParams(add.body).get('clazzType'), 'TJKC');
+    assert.equal(new URLSearchParams(add.body).get('secretVal'), teacher.secretVal);
+    assert.doesNotMatch(f.w.localStorage.getItem('july'), /fresh-class-value/);
+    stop(f);
+    await sleep(10);
+  } finally { f.dom.window.close(); }
+});
+
+test('教学班编号变化不自动替换旧记录，避免提交另一个同码教学班', async () => {
+  const f = await fixture('mobile', saved({ B09P000101: storedCourse('paused') }), 'queued', w => {
+    w.grablessonsVue.courseList[0].tcList[0].JXBID = 'new-class';
+  });
+  try {
+    start(f);
+    await sleep(20);
+    assert.equal(f.calls.filter(c => c.path.endsWith('/add')).length, 0);
+    assert.equal(JSON.parse(f.w.localStorage.getItem('july')).enrollDict.B09P000101.classID, teacher.JXBID);
+    assert.match(listText(f), /已暂停/);
+    assert.ok(f.messages.some(m => /编号已变更/.test(m.message)));
+  } finally { f.dom.window.close(); }
+});
+
+test('刷新后其他菜单的同一教学班不能覆盖原类别和凭据', async () => {
+  const f = await fixture('desktop', saved({ B09P000101: storedCourse('paused') }), 'queued', w => {
+    w.grablessonsVue.menuData.menuList.push({ teachingClassType: 'FANKC' });
+    w.grablessonsVue.teachingClassType = 'FANKC';
+  });
+  try {
+    start(f);
+    await sleep(20);
+    assert.equal(f.calls.filter(c => c.path.endsWith('/add')).length, 0);
+    const savedCourse = JSON.parse(f.w.localStorage.getItem('july')).enrollDict.B09P000101;
+    assert.equal(savedCourse.courseType, 'TJKC');
+    assert.equal(savedCourse.status, 'paused');
+    assert.ok(f.messages.some(m => /重新搜索/.test(m.message)));
+  } finally { f.dom.window.close(); }
+});
+
+test('沿用原版的志愿轮次、实验班与教材处理', async () => {
+  const f = await fixture('mobile', undefined, 'queued', w => {
+    w.grablessonsVue.courseList[0].tcList[0].hasTest = '1';
+  });
+  try {
+    f.w.document.querySelector('.add-course-button').click();
+    const vue = f.w.grablessonsVue;
+    const batch = vue.lcParam.currentBatch;
+    vue.lcParam.currentBatch = { ...batch, typeCode: '01' };
+    start(f);
+    await sleep(10);
+    assert.equal(f.calls.length, 0);
+    vue.lcParam.currentBatch = batch;
+    start(f);
+    await sleep(10);
+    stop(f);
+    await sleep(10);
+    f.w.document.querySelector('.delete-button').click();
+    vue.courseList[0].tcList[0].hasTest = '0';
+    f.w.document.querySelector('.add-course-button').click();
+    vue.sysParam.needBook = batch.canSelectBook = '1';
+    start(f);
+    await sleep(10);
+    assert.equal(f.calls.filter(c => c.path.endsWith('/add')).length, 0);
+    assert.equal(f.messages.filter(m => /实验班或教材/.test(m.message)).length, 2);
+  } finally { f.dom.window.close(); }
+});
+
+test('窄屏启动先让出官网课程区域，悬浮按钮可展开原面板', async () => {
+  const f = await fixture('mobile', undefined, 'queued', w => { w.innerWidth = 490; });
+  try {
+    const button = f.w.document.getElementById('seu-helper-toggle');
+    assert.equal(button.getAttribute('aria-expanded'), 'false');
+    f.w.document.querySelector('.add-course-button').click();
+    button.click();
+    assert.equal(button.getAttribute('aria-expanded'), 'true');
+    assert.match(listText(f), /测试课程/);
+    assert.equal(f.calls.length, 0);
   } finally { f.dom.window.close(); }
 });
 
@@ -128,11 +485,11 @@ test('悬浮入口不依赖官网样式或图标字体，鼠标和键盘均能�
     assert.equal(button.getAttribute('aria-expanded'), 'false');
     assert.notEqual(f.w.getComputedStyle(button).display, 'none');
     mouseClick();
-    assert.equal(panel.style.display, 'block');
+    assert.notEqual(panel.style.display, 'none');
     button.click(); // Native keyboard/programmatic click has detail === 0.
     assert.equal(panel.style.display, 'none');
     button.click();
-    assert.equal(panel.style.display, 'block');
+    assert.notEqual(panel.style.display, 'none');
     assert.equal(button.getAttribute('aria-expanded'), 'true');
     assert.equal(f.calls.length, 0);
   } finally { f.dom.window.close(); }
@@ -149,7 +506,7 @@ test('拖动悬浮入口只改变位置，不误开关面板', async () => {
     button.dispatchEvent(new f.w.MouseEvent('click', { bubbles: true, detail: 1 }));
     assert.notEqual(button.style.left, '30px');
     assert.notEqual(button.style.top, '250px');
-    assert.equal(panel.style.display, 'block');
+    assert.notEqual(panel.style.display, 'none');
     assert.equal(f.w.document.onmousemove, null);
     assert.equal(f.w.document.onmouseup, null);
   } finally { f.dom.window.close(); }
@@ -159,9 +516,9 @@ test('设置切换后仍可保存同步和异步单个间隔 1 毫秒，更多�
   const f = await fixture();
   let restored;
   try {
-    assert.match(script, /\/\/ @version\s+3\.5\.0\s/);
+    assert.equal(script.match(/\/\/ @version\s+(\S+)/)[1], release);
     assert.match(script, /\/\/ @author\s+july, nada\s/);
-    assert.match(f.w.document.getElementById('seu-panel').textContent, /ver3\.5\.0/);
+    assert.ok(f.w.document.getElementById('seu-panel').textContent.includes('ver' + release));
     f.w.document.getElementById('seu-settings-stop-button').click();
     await sleep(5);
     const main = f.w.document.querySelector('.seu-temp');
@@ -224,6 +581,31 @@ test('禁用搜索仍可进入更多设置；返回未确认的每组数量不�
     [...more.querySelectorAll('button')].find(button => button.textContent === '返回').click();
     [...main.querySelectorAll('button')].find(button => button.textContent === '确定').click();
     assert.equal(JSON.parse(f.w.localStorage.getItem('july')).settings.mode.groupSize, Number(initial));
+  } finally { f.dom.window.close(); }
+});
+
+test('官网切换选择和退选的可见性或禁用选择时，添加入口同步更新', async () => {
+  const f = await fixture();
+  try {
+    const row = f.w.document.querySelector('.el-row');
+    const choose = row.querySelector('button');
+    const drop = choose.cloneNode(false);
+    drop.textContent = '退选';
+    row.append(drop);
+    choose.style.display = 'none';
+    await sleep(150);
+    assert.equal(row.querySelector('.add-course-button'), null);
+    drop.hidden = true;
+    choose.style.display = '';
+    choose.disabled = true;
+    await sleep(150);
+    assert.equal(row.querySelector('.add-course-button'), null);
+    choose.disabled = false;
+    await sleep(150);
+    assert.equal(row.querySelectorAll('.add-course-button').length, 1);
+    choose.setAttribute('aria-disabled', 'true');
+    await sleep(150);
+    assert.equal(row.querySelector('.add-course-button'), null);
   } finally { f.dom.window.close(); }
 });
 

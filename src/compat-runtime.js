@@ -3,14 +3,17 @@
   let runController = null;
   let runPromise = null;
   let attachedSocket = null;
+  let socketBatch = '';
   const controllers = new Set();
-  const labels = { ready: '', submitting: '提交中', queued: '排队中', unknown: '待核实', failed: '失败', cancelled: '已取消' };
+  const labels = { ready: '', submitting: '提交中', queued: '排队中', paused: '已暂停', unknown: '待核实', failed: '失败', cancelled: '已取消' };
   const ledger = new core.Ledger(record => {
     const entry = Object.entries(enrollDict).find(([, course]) => core.keyOf(course) === core.keyOf(record.course));
     if (!entry) return;
     const [key, course] = entry;
     course.status = record.state;
     course.message = record.message;
+    if (record.state === 'paused') course.pausedAt = Date.now();
+    else delete course.pausedAt;
     if (record.state === 'success') {
       delete enrollDict[key];
       tip({ type: 'success', message: `${course.courseName}：已确认选课成功`, duration: 3000 });
@@ -22,7 +25,7 @@
     methods.updateUIState();
   });
 
-  function batchId() { return String(grablessonsVue.lcParam.currentBatch.code); }
+  function batchId() { return core.codeOf(grablessonsVue.lcParam?.currentBatch?.code); }
   function availableTypes() {
     const allowed = ['TJKC', 'FANKC', 'FAWKC', 'TYKC', 'XGKC'];
     const shown = (grablessonsVue.menuData?.menuList || []).map(item => item.teachingClassType);
@@ -30,13 +33,15 @@
   }
   function attachSocket() {
     const socket = grablessonsVue.sock;
-    if (!socket || socket === attachedSocket) return;
+    if (socket === attachedSocket) return;
     if (attachedSocket) attachedSocket.removeEventListener('message', onSocketMessage);
     attachedSocket = socket;
-    socket.addEventListener('message', onSocketMessage);
+    socketBatch = batchId();
+    socket?.addEventListener('message', onSocketMessage);
   }
   function onSocketMessage(event) {
-    try { ledger.receive(JSON.parse(event.data), batchId()); } catch { /* Ignore heartbeat/non-JSON frames. */ }
+    if (event.currentTarget !== grablessonsVue.sock || socketBatch !== batchId()) return;
+    try { ledger.receive(JSON.parse(event.data), socketBatch); } catch { /* Ignore heartbeat/non-JSON frames. */ }
   }
   function clamp(value, min, max, fallback) {
     return Number.isFinite(Number(value)) ? Math.max(min, Math.min(max, Math.trunc(Number(value)))) : fallback;
@@ -70,25 +75,65 @@
         body: json ? JSON.stringify(data) : new URLSearchParams(data).toString(),
       });
       if (!response.ok) {
-        if ([401, 403, 429].includes(response.status)) throw definitiveError(`官网拒绝请求（HTTP ${response.status}），已停止，请检查登录状态`);
+        if ([401, 402, 403, 429].includes(response.status)) throw definitiveError(`官网拒绝请求（HTTP ${response.status}），已停止，请检查登录状态`);
         throw new Error(`官网请求返回 HTTP ${response.status}，请检查登录和网络`);
       }
       let body;
-      try { body = await response.json(); } catch { throw new Error('官网返回了非 JSON 内容，请检查 VPN 或重新登录'); }
+      try { body = await response.json(); } catch (error) {
+        if (controller.signal.aborted) throw error;
+        runController?.abort();
+        throw new Error('官网返回了非 JSON 内容，请检查 VPN 或重新登录');
+      }
       if (['401', '402', '403', '429'].includes(core.codeOf(body?.code))) {
         throw definitiveError('登录失效或请求受限，已停止，请回官网检查');
       }
-      if (!body || body.code == null) throw new Error('官网响应结构变化，已停止');
+      if (!body || body.code == null) {
+        runController?.abort();
+        throw new Error('官网响应结构变化，已停止');
+      }
       return body;
     } finally {
       clearTimeout(timer);
       controllers.delete(controller);
     }
   }
-  async function selectedRows() {
-    const result = await post('/elective/select', {});
+  function checkBatch(batch) {
+    if (!batch || batchId() !== batch) throw definitiveError('选课轮次已变化，请刷新官网并核对课程');
+    const current = grablessonsVue.lcParam.currentBatch;
+    if (String(current.typeCode) === '01') throw definitiveError('当前为志愿轮次，请使用官网填写志愿');
+  }
+  function checkSubmission(batch) {
+    checkBatch(batch);
+    attachSocket();
+    if (attachedSocket?.readyState !== 1 || socketBatch !== batch) throw definitiveError('官网结果推送连接未就绪，请等待连接恢复或刷新官网');
+  }
+  async function selectedClasses(batch) {
+    checkBatch(batch);
+    const result = await post('/elective/select', {}, { batch });
+    checkBatch(batch);
     if (core.codeOf(result.code) !== '200' || !Array.isArray(result.data)) throw new Error('无法核对已选课程，请在官网检查');
-    return result.data;
+    return core.selectedIds(result.data);
+  }
+
+  async function reconcile(batch, signal) {
+    const selected = await selectedClasses(batch);
+    if (signal.aborted) return;
+    for (const [key, course] of Object.entries(enrollDict)) {
+      if (course.courseBatch !== batch || !selected.has(String(course.classID))) continue;
+      delete enrollDict[key];
+      ledger.records.delete(core.keyOf(course));
+      tip({ type: 'success', message: `${course.courseName} 已在官网已选列表中，已跳过`, duration: 3000 });
+    }
+    methods.saveData();
+    Components.reloadList();
+    methods.updateUIState();
+  }
+
+  async function confirmAction(message) {
+    try {
+      await grablessonsVue.$confirm(message, '提醒', { type: 'warning', closeOnClickModal: false });
+      return true;
+    } catch { return false; }
   }
 
   let methods = {
@@ -114,10 +159,10 @@
           const { secretVal, token, ...course } = saved;
           course.courseBatch = String(course.courseBatch || '');
           if (!/^[A-Z0-9]+$/i.test(code) || !course.classID) continue;
-          course.status = core.pending(course.status) ? 'unknown' : 'ready';
-          course.message = course.status === 'unknown' ? '上次提交结果待核实' : '需要重新获取当前会话课程信息';
+          course.status = core.savedState(course.status);
+          course.message = course.status === 'paused' ? '已暂停' : course.status === 'unknown' ? '上次提交结果待核实' : '需要重新获取当前会话课程信息';
           enrollDict[code] = course;
-          if (course.status === 'unknown') ledger.restore(course);
+          if (core.pending(course.status)) ledger.restore(course);
           if (course.courseBatch === batchId()) restoreCodes.push(code);
         }
       }
@@ -145,8 +190,8 @@
     },
     togglePanel() {
       const panel = document.getElementById('panel');
-      const open = panel.style.display !== 'block';
-      panel.style.display = open ? 'block' : 'none';
+      const open = panel.style.display === 'none';
+      panel.style.display = open ? 'grid' : 'none';
       document.getElementById('seu-helper-toggle')?.setAttribute('aria-expanded', String(open));
     },
     drag(e, node) {
@@ -183,7 +228,7 @@
       methods.updateUIState();
       let remaining = core.parseCodes(value);
       try {
-        remaining = methods.addEnrollDict(remaining.join(' '), null, null, !restoring, restoring);
+        remaining = methods.addEnrollDict(remaining.join(' '), null, null, !restoring);
         if (remaining.length && settings.mode.enableSearch) {
           for (const type of availableTypes()) {
             let page = 1;
@@ -195,7 +240,7 @@
               const signature = JSON.stringify(courseList.map(c => [c.KCH, c.JXBID, c.tcList?.map(t => t.JXBID)]));
               if (seen.has(signature)) throw new Error('查询重复返回同一页，已停止翻页，请在官网查找剩余课程');
               seen.add(signature);
-              remaining = methods.addEnrollDict(remaining.join(' '), type, courseList, false, restoring);
+              remaining = methods.addEnrollDict(remaining.join(' '), type, courseList, false);
               if ((page - 1) * settings.search.pageSize + courseList.length >= total) break;
               // The official client caches up to three pages per response.
               page += Math.max(1, Math.ceil(courseList.length / settings.search.pageSize));
@@ -213,15 +258,23 @@
         methods.updateUIState();
       }
     },
-    addEnrollDict(value, type = null, rows = null, showTip = true, restoring = false) {
+    addEnrollDict(value, type = null, rows = null, showTip = true) {
       type ||= grablessonsVue.teachingClassType;
       rows ||= grablessonsVue.courseList;
       const remaining = [];
       for (const code of core.parseCodes(value)) {
         const old = enrollDict[code];
-        if (old?.secretVal && old.courseBatch === batchId() && !restoring) continue;
+        if (old && old.courseBatch === batchId()) {
+          if (old.secretVal) continue;
+          if (old.courseType && old.courseType !== type) { remaining.push(code); continue; }
+        }
         const found = availableTypes().includes(type) ? core.findCourse(code, rows, type, batchId()) : null;
         if (!found) { remaining.push(code); continue; }
+        if (old && old.courseBatch === batchId() && core.keyOf(old) !== core.keyOf(found)) {
+          remaining.push(code);
+          tip({ type: 'warning', message: `${code} 的教学班编号已变更，请先核对原课程`, duration: 4000 });
+          continue;
+        }
         if (old && core.pending(old.status) && core.keyOf(old) === core.keyOf(found)) {
           Object.assign(old, found, { status: old.status, message: old.message });
         } else enrollDict[code] = found;
@@ -245,50 +298,75 @@
       runController = new AbortController();
       const signal = runController.signal;
       const originalBatch = batchId();
+      const getCourses = () => Object.values(enrollDict).filter(c => c.courseBatch === originalBatch);
       methods.updateUIState();
       runPromise = (async () => {
-        if (String(grablessonsVue.lcParam.currentBatch.typeCode) === '01') throw new Error('当前为志愿轮次，请使用官网填写志愿；本版自动提交支持普通选课轮次');
-        const selected = await selectedRows();
-        for (const [key, course] of Object.entries(enrollDict)) {
-          if (course.courseBatch !== originalBatch) continue;
-          if (core.containsClass(selected, course.classID)) {
-            delete enrollDict[key];
-            ledger.records.delete(core.keyOf(course));
-          }
-          else if (course.status === 'cancelled') course.status = 'ready';
+        checkBatch(originalBatch);
+        if (!getCourses().length) throw new Error('请先添加当前轮次的课程');
+        // Give late pushes a brief chance to settle before checking the official list.
+        const lastPause = Math.max(0, ...getCourses().filter(c => c.status === 'paused').map(c => Number(c.pausedAt) || 0));
+        const grace = Math.min(1000, lastPause + 1000 - Date.now());
+        if (grace > 0) await core.delay(grace, signal);
+        if (signal.aborted || !getCourses().length) return;
+        await reconcile(originalBatch, signal);
+        if (signal.aborted) return;
+
+        // Older versions saved both stops and interrupted requests as unknown.
+        const uncertain = getCourses().filter(c => c.status === 'unknown');
+        let retryUnknown = false;
+        if (uncertain.length) {
+          retryUnknown = await core.untilStopped(confirmAction(
+            `${uncertain.map(c => c.courseName).join('、')} 的上次结果待核实，暂未出现在已选列表中，可能仍在排队。确认重新提交这些课程吗？取消将跳过这些课程。`
+          ), signal);
+          if (signal.aborted) return;
+          if (retryUnknown) await reconcile(originalBatch, signal);
+          if (signal.aborted) return;
         }
-        methods.saveData();
-        Components.reloadList();
+        const retries = new Set();
+        for (const course of getCourses()) {
+          if (course.status === 'cancelled') course.status = 'ready';
+          if (course.status === 'paused' || (retryUnknown && course.status === 'unknown')) retries.add(course);
+        }
         await core.run({
           signal, mode: { ...settings.mode }, interval: methods.getCurrentInterval(settings),
-          getCourses: () => Object.values(enrollDict).filter(c => c.courseBatch === originalBatch),
-          send: async course => {
+          getCourses, retries,
+          send: async (course, retry) => {
             if (signal.aborted) return;
-            if (batchId() !== originalBatch) { runController.abort(); throw new Error('选课轮次已变化，请重新添加课程'); }
-            if (!course.secretVal) { course.status = 'cancelled'; course.message = '请重新搜索本课程，获取当前会话信息'; return; }
-            if (course.hasTest || (String(grablessonsVue.sysParam.needBook) === '1' && String(grablessonsVue.lcParam.currentBatch.canSelectBook) === '1')) {
-              course.status = 'cancelled'; course.message = '本课程需填写实验班或教材选项，请使用官网选择';
+            checkBatch(originalBatch);
+            // On reload the menu can arrive after init(). Only recover missing credentials.
+            if (!course.secretVal && course.courseType === grablessonsVue.teachingClassType && availableTypes().includes(course.courseType)) {
+              const code = Object.keys(enrollDict).find(key => enrollDict[key] === course);
+              const found = core.findCourse(code, grablessonsVue.courseList, course.courseType, originalBatch);
+              if (found && core.keyOf(found) === core.keyOf(course)) {
+                course.secretVal = found.secretVal;
+                course.hasTest = found.hasTest;
+              }
+            }
+            if (!course.secretVal || course.hasTest || (String(grablessonsVue.sysParam.needBook) === '1' && String(grablessonsVue.lcParam.currentBatch.canSelectBook) === '1')) {
+              if (!core.pending(course.status)) course.status = 'cancelled';
+              course.message = !course.secretVal ? '请重新搜索本课程，获取当前会话信息' : '本课程需填写实验班或教材选项，请使用官网选择';
               tip({ type: 'warning', message: `${course.courseName}：${course.message}`, duration: 4000 });
               return;
             }
-            attachSocket();
-            if (attachedSocket?.readyState !== 1) { runController.abort(); throw new Error('官网结果推送连接未就绪，请等待连接恢复或刷新官网'); }
-            await core.attempt({ course, ledger, signal,
-              submit: data => post('/elective/clazz/add', data, { batch: originalBatch }),
-              confirm: async message => {
-                if (signal.aborted) return false;
-                try { await grablessonsVue.$confirm(`${message}，确认选择这门课程吗？`, '提醒', { type: 'warning', closeOnClickModal: false }); return !signal.aborted; }
-                catch { return false; }
+            checkSubmission(originalBatch);
+            await core.attempt({ course, ledger, signal, retry,
+              submit: data => {
+                if (data.isConfirm) checkSubmission(originalBatch);
+                return post('/elective/clazz/add', data, { batch: originalBatch });
               },
-              verify: async target => core.containsClass(await selectedRows(), target.classID),
+              confirm: message => confirmAction(`${message}，确认选择这门课程吗？`),
+              verify: async target => (await selectedClasses(originalBatch)).has(String(target.classID)),
             });
           },
         });
-        const unresolved = Object.values(enrollDict).filter(c => c.courseBatch === originalBatch && core.pending(c.status));
+        if (signal.aborted) return;
+        const unresolved = getCourses().filter(c => c.status === 'unknown');
         if (unresolved.length) tip({ type: 'warning', message: `${unresolved.length} 门课程结果待核实，已保留并暂停重复提交`, duration: 5000 });
       })();
       try { await runPromise; }
-      catch (error) { tip({ type: 'warning', message: error.message || '运行中断，请检查官网', duration: 4000 }); }
+      catch (error) {
+        if (signal.reason !== core.manualStop) tip({ type: 'warning', message: error.message || '运行中断，请检查官网', duration: 4000 });
+      }
       finally {
         runController.abort();
         isRunning = false; shouldStop = false; runPromise = null;
@@ -297,7 +375,7 @@
     },
     async stopEnrolling() {
       shouldStop = true;
-      runController?.abort();
+      runController?.abort(core.manualStop);
       for (const controller of controllers) controller.abort();
       methods.updateUIState();
       // Stopping cannot undo a request already accepted by the server.
@@ -320,8 +398,12 @@
       scheduled = false;
       const retained = new Set();
       const supported = availableTypes().includes(grablessonsVue.teachingClassType);
-      for (const select of document.querySelectorAll('button.el-button')) {
-        if (!supported || select.closest('#seu-helper-root') || select.classList.contains('add-course-button') || !/^选择$/.test(select.textContent.trim())) continue;
+      const host = document.getElementById('xsxkapp');
+      for (const select of host.querySelectorAll('button.el-button')) {
+        if (!supported || select.classList.contains('add-course-button') || select.textContent.trim() !== '选择') continue;
+        if (select.disabled || select.hidden || select.classList.contains('is-disabled') || select.getAttribute('aria-disabled') === 'true') continue;
+        const style = getComputedStyle(select);
+        if (style.display === 'none' || style.visibility === 'hidden') continue;
         const parent = select.parentElement;
         if (!parent) continue;
         const card = select.closest('.el-card__body') || select.closest('tr');
@@ -351,10 +433,17 @@
         button.disabled = isRunning || searching;
         retained.add(button);
       }
-      for (const button of document.querySelectorAll('button.add-course-button')) if (!retained.has(button)) button.remove();
+      for (const button of host.querySelectorAll('button.add-course-button')) if (!retained.has(button)) button.remove();
     };
-    const observer = new MutationObserver(() => { if (!scheduled) { scheduled = true; setTimeout(scan, 100); } });
-    observer.observe(document.getElementById('xsxkapp'), { childList: true, characterData: true, subtree: true });
+    const observer = new MutationObserver(changes => {
+      if (scheduled || changes.every(change => change.target.classList?.contains('add-course-button'))) return;
+      scheduled = true;
+      setTimeout(scan, 100);
+    });
+    observer.observe(document.getElementById('xsxkapp'), {
+      childList: true, characterData: true, subtree: true,
+      attributeFilter: ['style', 'class', 'disabled', 'hidden', 'aria-disabled'],
+    });
     scan();
     window.addEventListener('pagehide', () => observer.disconnect(), { once: true });
   };
@@ -388,4 +477,9 @@
   };
 
   Components.mount();
+  // Keep teaching-class controls reachable on the narrow layout.
+  if (window.innerWidth < 720) methods.togglePanel();
+  window.matchMedia?.('(max-width: 719px)').addEventListener('change', event => {
+    if (event.matches && !isRunning && document.getElementById('panel').style.display !== 'none') methods.togglePanel();
+  });
   methods.init().catch(error => tip({ type: 'warning', message: error.message || '助手初始化失败', duration: 5000 }));

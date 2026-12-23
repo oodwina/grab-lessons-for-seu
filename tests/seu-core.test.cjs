@@ -88,11 +88,88 @@ test('无WebSocket结果时，官方已选列表可证实成功；列表缺失�
   assert.throws(() => core.containsClass({}, 'class-a'));
 });
 
-test('停止排队等待不触发补发或已选查询，保留不确定状态', async () => {
+test('非手动中断排队时不触发补发或已选查询，保留不确定状态', async () => {
   const options = setup();
   options.submit = async () => { options.controller.abort(); return { code: 200 }; };
   options.verify = async () => assert.fail('停止后不得再查询');
   assert.equal(await core.attempt(options), 'unknown');
+});
+
+test('手动停止不丢弃在途记录，刷新后仍能接收之前的最终推送', async () => {
+  const options = setup();
+  options.submit = async () => {
+    options.controller.abort(core.manualStop);
+    throw new DOMException('stopped', 'AbortError');
+  };
+  assert.equal(await core.attempt(options), 'paused');
+  const { CODE } = core.serializable({ CODE: options.course }, {}).enrollDict;
+  assert.equal(CODE.status, 'paused');
+  const ledger = new core.Ledger();
+  const record = ledger.restore(CODE);
+  assert.equal(ledger.start(CODE), null);
+  assert.equal(ledger.receive(packet(), 'batch-a'), true);
+  assert.equal(record.state, 'success');
+});
+
+test('恢复只对本次手动开始有效，新请求结果不明时循环不得重复发送', async () => {
+  const options = setup();
+  options.course.status = 'paused';
+  options.ledger.restore(options.course);
+  let calls = 0;
+  options.submit = async () => { calls++; throw new Error('network'); };
+  await core.run({
+    getCourses: () => [options.course], signal: options.signal, mode: { isCyclic: true, cycleCount: 3 },
+    retries: new Set([options.course]), sleep: async () => {},
+    send: (course, retry) => core.attempt({ ...options, course, retry }),
+  });
+  assert.equal(calls, 1);
+  assert.equal(options.course.status, 'unknown');
+});
+
+test('分组等待时迟到的成功推送可阻止快照中的下一次提交', async () => {
+  const options = setup();
+  options.course.status = 'paused';
+  options.ledger.restore(options.course);
+  const sent = [];
+  await core.run({
+    getCourses: () => [{ ...sample(), classID: 'first' }, options.course],
+    signal: options.signal, mode: { isAsync: true }, retries: new Set([options.course]),
+    sleep: async () => {},
+    send: async course => {
+      sent.push(course.classID);
+      options.ledger.receive(packet(), 'batch-a');
+    },
+  });
+  assert.deepEqual(sent, ['first']);
+});
+
+test('二次确认期间收到成功推送，不再发送确认请求', async () => {
+  const options = setup();
+  let calls = 0;
+  options.submit = async () => { calls++; return { code: 301 }; };
+  options.confirm = async () => options.ledger.receive(packet(), 'batch-a');
+  assert.equal(await core.attempt(options), 'success');
+  assert.equal(calls, 1);
+});
+
+test('入队后核验接口拒绝或手动停止都不能把入队当成选课失败', async () => {
+  for (const manual of [false, true]) {
+    const options = setup();
+    options.submit = async () => ({ code: 200 });
+    options.verify = async () => {
+      if (manual) options.controller.abort(core.manualStop);
+      throw Object.assign(new Error('verification interrupted'), { definitive: true });
+    };
+    assert.equal(await core.attempt(options), manual ? 'paused' : 'unknown');
+    assert.equal(options.ledger.receive(packet(), 'batch-a'), true);
+  }
+});
+
+test('已选课程支持直接和嵌套教学班，缺失编号的记录不能被当成未选', () => {
+  assert.deepEqual([...core.selectedIds([{ JXBID: 123 }, { tcList: [{ JXBID: 'a' }] }])], ['123', 'a']);
+  for (const row of [null, {}, { JXBID: '' }, { tcList: [{}] }]) {
+    assert.throws(() => core.selectedIds([row]), /教学班编号/);
+  }
 });
 
 test('网络错误不能当成服务端明确拒绝，禁止自动重发', async () => {
