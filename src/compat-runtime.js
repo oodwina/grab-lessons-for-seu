@@ -398,6 +398,9 @@
       scheduled = false;
       const retained = new Set();
       const supported = availableTypes().includes(grablessonsVue.teachingClassType);
+      const isSports = grablessonsVue.teachingClassType === 'TYKC';
+      // 体育课将项目名放在班号后的同一对方括号内，如 [101 -网球课 ]。
+      const optionalProject = isSports ? String.raw`(?:-[^\[\]]+)?` : '';
       const host = document.getElementById('xsxkapp');
       for (const select of host.querySelectorAll('button.el-button')) {
         if (!supported || select.classList.contains('add-course-button') || select.textContent.trim() !== '选择') continue;
@@ -410,13 +413,14 @@
         if (!card) continue;
         const container = select.closest('.el-collapse-item') || select.closest('td.el-table__expanded-cell')?.parentElement?.previousElementSibling || card;
         const title = container.textContent || '';
-        const text = card.textContent || '';
+        const heading = isSports ? card.querySelector('.one-row') : null;
+        const text = (heading || card).textContent || '';
         const matches = [];
         for (const course of grablessonsVue.courseList || []) {
           if (!title.includes(course.KCH)) continue;
           for (const teacher of course.tcList || [course]) {
             const sequence = String(teacher.KXH || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            if (sequence && new RegExp(`\\[\\s*${sequence}\\s*\\]`).test(text)) matches.push(`${course.KCH}${teacher.KXH}`);
+            if (sequence && new RegExp(`\\[\\s*${sequence}\\s*${optionalProject}\\]`).test(text)) matches.push(`${course.KCH}${teacher.KXH}`);
           }
         }
         if (matches.length !== 1) continue;

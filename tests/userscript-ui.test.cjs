@@ -162,6 +162,50 @@ for (const layout of ['mobile', 'desktop']) test(`${layout}：原面板挂载，
   } finally { f.dom.window.close(); }
 });
 
+for (const layout of ['desktop', 'mobile']) test(`${layout}：体育项目名在方括号内时，“添加”精确绑定两位和三位班号`, async () => {
+  const f = await fixture(layout, saved({}), 'queued', w => {
+    const vue = w.grablessonsVue;
+    vue.teachingClassType = 'TYKC';
+    vue.menuData.menuList.push({ teachingClassType: 'TYKC' });
+    // 10 与 101 不能相互匹配，卡片里的其他方括号也不是课序号。
+    const classes = ['10', '101', '36'].map(KXH => ({ ...teacher, KXH, JXBID: 'pe-' + KXH }));
+    vue.courseList[0].tcList = classes;
+    const first = w.document.querySelector('.jxb-card');
+    const second = first.cloneNode(true);
+    first.after(second);
+    first.querySelector('.one-row').innerHTML = '<span>[101</span> <span>-网球课</span> <span>]测试教师</span>';
+    first.querySelector('.card-item').append('场地 [10]');
+    second.querySelector('.one-row').innerHTML = '<span>[36</span><span>-乒乓球课</span><span>]测试教师</span>';
+  });
+  try {
+    const buttons = [...f.w.document.querySelectorAll('.add-course-button')];
+    assert.deepEqual(buttons.map(b => b.dataset.seuCourseCode), ['B09P0001101', 'B09P000136']);
+    for (const button of buttons) button.click();
+    const { enrollDict } = JSON.parse(f.w.localStorage.getItem('july'));
+    assert.equal(enrollDict.B09P0001101.classID, 'pe-101');
+    assert.equal(enrollDict.B09P000136.classID, 'pe-36');
+    assert.equal(enrollDict.B09P000136.courseType, 'TYKC');
+    assert.equal(f.calls.length, 0);
+  } finally { f.dom.window.close(); }
+});
+
+test('体育项目班号不唯一时不显示“添加”，保留普通课程的原匹配规则', async () => {
+  const f = await fixture('desktop', saved({}), 'queued', w => {
+    w.document.querySelector('.one-row').textContent = '[01 -网球课 ]测试教师';
+  });
+  try {
+    assert.equal(f.w.document.querySelector('.add-course-button'), null);
+    const vue = f.w.grablessonsVue;
+    vue.menuData.menuList.push({ teachingClassType: 'TYKC' });
+    vue.teachingClassType = 'TYKC';
+    vue.courseList[0].tcList.push({ ...teacher, JXBID: 'other-class' });
+    f.w.document.querySelector('.one-row').textContent = '[01 -篮球课 ]测试教师';
+    await sleep(150);
+    assert.equal(f.w.document.querySelector('.add-course-button'), null);
+    assert.equal(f.calls.length, 0);
+  } finally { f.dom.window.close(); }
+});
+
 test('实际生成文件：发送正确请求，只在最终推送后移除课程，保留官网监听器', async () => {
   const f = await fixture();
   try {
