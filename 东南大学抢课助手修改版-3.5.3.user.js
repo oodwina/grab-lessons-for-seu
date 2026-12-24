@@ -354,8 +354,11 @@ function renderTimetable(doc, courses, term) {
   viewport.content = 'width=device-width, initial-scale=1';
   add(doc.head, 'style', `
     * { box-sizing: border-box }
-    body { margin: 0; background: #eef3fa; color: #60646e; font: 12px/1.45 Arial,"Microsoft YaHei",sans-serif }
-    main { margin: auto; max-width: 1152px; min-height: 100vh; background: white; padding: 0 20px 32px }
+    /* An about:blank popup can use quirks mode and reset fonts on tables. */
+    html { -webkit-text-size-adjust: 100%; text-size-adjust: 100% }
+    body, table { color: #606266; font: 12px/1.45 Arial,"Microsoft YaHei",sans-serif }
+    body { margin: 0; background: #eef3fa }
+    main { margin: 0 auto; width: 100%; max-width: 1152px; min-height: 100vh; background: white; padding: 0 20px 32px }
     header, .toolbar { display: flex; align-items: center; gap: 12px }
     header { margin: 0 -20px 22px; padding: 0 32px; min-height: 54px; background: #2655c8; color: white }
     header strong { font: bold 18px KaiTi,serif; letter-spacing: 2px }
@@ -369,14 +372,15 @@ function renderTimetable(doc, courses, term) {
     button:hover, select:hover { background: #f2f6ff }
     section { overflow: auto }
     table { width: 100%; min-width: 1020px; border-collapse: collapse; table-layout: fixed; text-align: left; --slot: 49px }
-    th, td { border: 1px solid #dce1f7; font-weight: normal; padding: 0; overflow-wrap: anywhere }
+    th, td { font: inherit; text-align: left; vertical-align: middle; border: 1px solid #dce1f7; padding: 0; overflow-wrap: anywhere }
     th { padding: 0 8px; background: white; height: var(--slot) }
     thead th { background: #e9f1fb; height: 26px }
-    .grid th:first-child { width: 72px; position: sticky; left: 0; z-index: 1 }
-    .block { height: calc(var(--span) * var(--slot) - 1px); overflow: auto; padding: 0 8px; display: flex; flex-direction: column }
-    .block > div { flex: none; white-space: pre-line; margin: auto 0 }
+    .grid col:first-child { width: 72px }
+    .grid th { white-space: nowrap }
+    .grid th:first-child { position: sticky; left: 0; z-index: 1 }
+    .block { padding: 0 8px; white-space: pre-line; text-wrap: balance }
     .block > div + div { border-top: 1px dashed #bdc8e0; padding-top: 4px }
-    .block.compact { line-height: 15px; font-size: 11px }
+    .grid td[rowspan="1"] .block { line-height: 1.3 }
     .conflict { color: #aa3025; background: #fff4f0 }
     p { margin: 8px 0; color: #566583 }
     .list td, .list th { padding: 12px 8px; border-width: 0 0 1px; background: white }
@@ -395,8 +399,9 @@ function renderTimetable(doc, courses, term) {
       header, select, button { display: none }
       section, .block { max-height: none; overflow: visible }
       table { min-width: 0; font-size: 10px }
-      .block { height: auto; padding: 2px }
-      .grid th:first-child { position: static; width: 65px }
+      .block { padding: 2px }
+      .grid col:first-child { width: 65px }
+      .grid th:first-child { position: static }
       tr { break-inside: avoid }
     }
   `);
@@ -421,6 +426,10 @@ function renderTimetable(doc, courses, term) {
     const table = add(add(main, 'section'), 'table');
     table.className = className;
     table.setAttribute('aria-label', title);
+    if (className === 'grid') {
+      const columns = add(table, 'colgroup');
+      labels.forEach(() => add(columns, 'col'));
+    }
     const row = table.createTHead().insertRow();
     for (const label of labels) add(row, 'th', label).scope = 'col';
     return table.createTBody();
@@ -461,9 +470,7 @@ function renderTimetable(doc, courses, term) {
         if (group.length) {
           cell.rowSpan = end - start + 1;
           const block = add(cell, 'div');
-          block.className = cell.rowSpan === 1 ? 'block compact' : 'block';
-          block.style.setProperty('--span', cell.rowSpan);
-          block.tabIndex = 0;
+          block.className = 'block';
           for (const item of group) {
             const { course, label, room } = item;
             const name = [course.name, course.section].filter(Boolean).join('-');

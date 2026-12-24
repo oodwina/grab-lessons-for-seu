@@ -675,7 +675,8 @@ test('Vue 复用卡片节点后，添加按钮重新绑定教学班；退选按�
 
 async function timetableFixture(t, stored, prepare) {
   const f = await fixture('desktop', stored, 'success', prepare);
-  const preview = new JSDOM('<!doctype html>').window;
+  // Match an empty window.open popup, including Chromium's quirks-mode table defaults.
+  const preview = new JSDOM('').window;
   t.after(() => { preview.close(); f.w.close(); });
   f.w.open = (url, target) => {
     assert.equal(url, '');
@@ -707,6 +708,10 @@ test('模拟课表按星期、节次合并连堂，保留多个时段，不泄�
   assert.match(doc.body.textContent, /测试学期/);
   assert.doesNotMatch(doc.documentElement.outerHTML, /fixture-secret|fixture-token|nested-credential/);
   const grid = doc.querySelector('.grid');
+  assert.equal(doc.compatMode, 'BackCompat');
+  assert.equal(grid.querySelectorAll('col').length, 8);
+  assert.equal(preview.getComputedStyle(grid).fontSize, '12px');
+  assert.equal(preview.getComputedStyle(grid.querySelector('th')).whiteSpace, 'nowrap');
   assert.equal(grid.tHead.rows[0].cells.length, 8);
   const rows = grid.tBodies[0].rows;
   assert.equal(rows.length, 13);
@@ -715,6 +720,12 @@ test('模拟课表按星期、节次合并连堂，保留多个时段，不泄�
   assert.equal(rows[3].cells.length, 7);
   assert.equal(rows[5].cells.length, 8);
   assert.match(rows[12].cells[7].textContent, /<img src=x>/);
+  const blocks = grid.querySelectorAll('.block');
+  assert.equal(blocks.length, 2);
+  for (const block of blocks) {
+    assert.equal(preview.getComputedStyle(block).fontSize, preview.getComputedStyle(blocks[0]).fontSize);
+    assert.notEqual(preview.getComputedStyle(block).overflow, 'auto');
+  }
   assert.equal(doc.querySelector('img'), null);
   select(1);
   assert.equal(rows[12].cells[7].textContent, '');
