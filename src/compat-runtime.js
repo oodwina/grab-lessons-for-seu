@@ -188,6 +188,25 @@
       try { localStorage.setItem('july', JSON.stringify(core.serializable(enrollDict, settings))); }
       catch { tip({ type: 'warning', message: '本地设置未能保存，请勿在结果未明时刷新重试', duration: 3000 }); }
     },
+    openTimetable() {
+      const preview = window.open('', '_blank');
+      if (!preview) {
+        tip({ type: 'warning', message: '课表窗口被拦截，请允许本站打开弹窗后重试', duration: 4000 });
+        return;
+      }
+      preview.opener = null;
+      const batch = batchId();
+      const courses = Object.entries(enrollDict)
+        .filter(([, course]) => batch && course.courseBatch === batch)
+        .map(([code, c]) => ({
+          number: c.number || code, name: c.courseName || code, section: c.section,
+          teacher: c.teacherName, meetings: c.meetings, location: c.location,
+          campus: c.campus, credits: c.credits, hours: c.hours,
+        }));
+      const current = grablessonsVue.lcParam?.currentBatch;
+      const term = current?.schoolTermName || current?.termName || current?.name;
+      renderTimetable(preview.document, courses, term);
+    },
     togglePanel() {
       const panel = document.getElementById('panel');
       const open = panel.style.display === 'none';

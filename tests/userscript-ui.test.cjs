@@ -672,3 +672,111 @@ test('Vue 复用卡片节点后，添加按钮重新绑定教学班；退选按�
     assert.equal(f.w.document.querySelector('.add-course-button'), null);
   } finally { f.dom.window.close(); }
 });
+
+async function timetableFixture(t, stored, prepare) {
+  const f = await fixture('desktop', stored, 'success', prepare);
+  // Match an empty window.open popup, including Chromium's quirks-mode table defaults.
+  const preview = new JSDOM('').window;
+  t.after(() => { preview.close(); f.w.close(); });
+  f.w.open = (url, target) => {
+    assert.equal(url, '');
+    assert.equal(target, '_blank');
+    return preview;
+  };
+  const open = () => f.w.document.querySelector('#seu-timetable-button').click();
+  const select = week => {
+    const picker = preview.document.querySelector('select');
+    picker.value = week;
+    picker.dispatchEvent(new preview.Event('change'));
+  };
+  return { ...f, open, select, preview, doc: preview.document };
+}
+
+test('模拟课表按星期、节次合并连堂，保留多个时段，不泄露凭据或触发请求', async t => {
+  const { w, doc, preview, calls, open, select } = await timetableFixture(t, undefined, w => {
+    w.grablessonsVue.lcParam.currentBatch.name = '测试学期';
+    w.grablessonsVue.courseList[0].tcList[0].SKSJ = [
+      { SKXQ: '2', KSJC: '3', JSJC: '5', SKZC: '1111', SKDD: '教室甲', token: 'nested-credential' },
+      { SKXQ: 7, KSJC: 13, JSJC: 13, SKZCMC: '2周', SKDD: '<img src=x>' },
+    ];
+  });
+  w.document.querySelector('.add-course-button').click();
+  const savedList = w.localStorage.getItem('july');
+  assert.doesNotMatch(savedList, /nested-credential|fixture-secret/);
+  open();
+  assert.equal(preview.opener, null);
+  assert.match(doc.body.textContent, /测试学期/);
+  assert.doesNotMatch(doc.documentElement.outerHTML, /fixture-secret|fixture-token|nested-credential/);
+  const grid = doc.querySelector('.grid');
+  assert.equal(doc.compatMode, 'BackCompat');
+  assert.equal(grid.querySelectorAll('col').length, 8);
+  assert.equal(preview.getComputedStyle(grid).fontSize, '12px');
+  assert.equal(preview.getComputedStyle(grid.querySelector('th')).whiteSpace, 'nowrap');
+  assert.equal(grid.tHead.rows[0].cells.length, 8);
+  const rows = grid.tBodies[0].rows;
+  assert.equal(rows.length, 13);
+  assert.equal(rows[2].cells[2].rowSpan, 3);
+  assert.match(rows[2].cells[2].textContent, /测试课程-01\n1-4周 3-5节\n教室甲\n测试教师/);
+  assert.equal(rows[3].cells.length, 7);
+  assert.equal(rows[5].cells.length, 8);
+  assert.match(rows[12].cells[7].textContent, /<img src=x>/);
+  const blocks = grid.querySelectorAll('.block');
+  assert.equal(blocks.length, 2);
+  for (const block of blocks) {
+    assert.equal(preview.getComputedStyle(block).fontSize, preview.getComputedStyle(blocks[0]).fontSize);
+    assert.notEqual(preview.getComputedStyle(block).overflow, 'auto');
+  }
+  assert.equal(doc.querySelector('img'), null);
+  select(1);
+  assert.equal(rows[12].cells[7].textContent, '');
+  assert.equal(w.localStorage.getItem('july'), savedList);
+  assert.equal(calls.length, 0);
+});
+
+test('模拟课表区分单双周、部分重叠与未知周次，仅显示当前轮次', async t => {
+  const course = (id, start, end, mask) => storedCourse('paused', {
+    classID: id, courseName: id, meetings: [{ day: 1, start, end, mask }],
+  });
+  const { open, doc, select } = await timetableFixture(t, saved({
+    A: course('单周', 1, 2, '1010'), B: course('双周', 1, 2, '0101'),
+    C: course('交叉', 2, 4, '0010'), D: course('未知', 4, 5, ''),
+    E: storedCourse('ready', { courseName: '历史课程', courseBatch: 'other' }),
+  }));
+  open();
+  assert.doesNotMatch(doc.body.textContent, /历史课程/);
+  assert.equal(doc.querySelector('td').rowSpan, 5);
+  assert.equal(doc.querySelectorAll('.conflict').length, 2);
+  assert.match(doc.querySelector('[role=status]').textContent, /交叉、单周/);
+  select(2);
+  assert.equal(doc.querySelectorAll('.conflict').length, 0);
+  assert.match(doc.querySelector('.grid').textContent, /双周/);
+  assert.doesNotMatch(doc.querySelector('.grid').textContent, /单周|交叉/);
+  assert.match(doc.querySelector('.grid').textContent, /未知/);
+  select(3);
+  assert.equal(doc.querySelectorAll('.conflict').length, 2);
+});
+
+test('旧列表的时间文本可恢复；未排课、非法节次列在表格下方', async t => {
+  const { open, doc, select } = await timetableFixture(t, saved({
+    A: storedCourse('ready', { location: '1-4周(单) 星期一 第1-2节 测试教室<br>1-4周 星期日 第3节 测试场地' }),
+    B: storedCourse('ready', { courseName: '待排课' }),
+    C: storedCourse('ready', { courseName: '异常课', meetings: [{ day: 1, start: 4, end: 14 }] }),
+  }));
+  open();
+  const grid = doc.querySelector('.grid');
+  assert.match(grid.textContent, /测试教室/);
+  assert.match(doc.querySelector('.list').textContent, /待排课.*异常课/);
+  select(2);
+  assert.doesNotMatch(grid.textContent, /测试教室/);
+  assert.match(grid.textContent, /测试场地/);
+});
+
+test('空列表仍显示完整课表，弹窗被拦截时提示用户', async t => {
+  const { w, open, doc, messages } = await timetableFixture(t);
+  open();
+  assert.equal(doc.querySelectorAll('.grid td').length, 7 * 13);
+  assert.match(doc.body.textContent, /暂无待选课程/);
+  w.open = () => null;
+  open();
+  assert.match(messages.at(-1).message, /弹窗/);
+});
