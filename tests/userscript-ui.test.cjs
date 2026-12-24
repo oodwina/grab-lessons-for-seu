@@ -63,6 +63,7 @@ function pushResult(w, socket = w.grablessonsVue.sock, clazzId = teacher.JXBID) 
 }
 
 const baseline = fs.readFileSync(path.join(__dirname, '../东南大学抢课助手修改版-3.5.0.user.js'), 'utf8');
+const stable353 = fs.readFileSync(path.join(__dirname, '../东南大学抢课助手修改版-3.5.3.user.js'), 'utf8');
 
 // Run both generated userscripts against identical page data and local-only routes.
 async function trace(source, scenario) {
@@ -115,9 +116,11 @@ async function trace(source, scenario) {
 }
 
 for (const scenario of ['success', 'confirm', 'selected', 'menu', 'batch', 'timeout']) {
-  test('对比 3.5.0 的请求、超时与结果处理 / ' + scenario, async () => {
+  test('对比 3.5.0 和 3.5.3 的请求、超时与结果处理 / ' + scenario, async () => {
     const old = await trace(baseline, scenario);
+    const stable = await trace(stable353, scenario);
     const current = await trace(script, scenario);
+    assert.deepEqual(current, stable);
     assert.deepEqual(current, old);
     const adds = current.requests.filter(r => r.path.endsWith('/add'));
     assert.equal(adds.length, scenario === 'selected' ? 0 : scenario === 'confirm' ? 2 : 1);
@@ -135,7 +138,8 @@ for (const scenario of ['success', 'confirm', 'selected', 'menu', 'batch', 'time
 }
 
 test('对比 3.5.0 手动停止后重启，未选的课程只在修复版恢复发送', async () => {
-  const [old, current] = await Promise.all([trace(baseline, 'restart'), trace(script, 'restart')]);
+  const [old, stable, current] = await Promise.all([baseline, stable353, script].map(source => trace(source, 'restart')));
+  assert.deepEqual(current, stable);
   assert.match(old.first, /排队中/);
   assert.equal(old.first, current.first);
   assert.match(old.last, /待核实/);
@@ -301,22 +305,25 @@ test('手动停止正在发送的请求，立即重启时的迟到成功阻止�
   } finally { f.dom.window.close(); }
 });
 
-test('旧版待核实可取消或确认恢复，确认后再查一次已选', async () => {
+test('待核实只核对官网，不弹窗、不重发，查到已选后移除', async () => {
   const f = await fixture('mobile', saved({ B09P000101: storedCourse('unknown') }), 'queued');
   try {
     let confirms = 0;
-    f.w.grablessonsVue.$confirm = async () => { if (++confirms === 1) throw new Error('cancel'); };
+    f.w.grablessonsVue.$confirm = async () => { confirms++; };
     start(f);
     await sleep(15);
     assert.match(listText(f), /待核实/);
     assert.equal(f.calls.length, 1);
+    const fetch = f.w.fetch;
+    f.w.fetch = async (url, options) => {
+      await fetch(url, options);
+      return response([{ JXBID: teacher.JXBID }]);
+    };
     start(f);
     await sleep(20);
-    assert.equal(confirms, 2);
-    assert.deepEqual(f.calls.map(c => c.path.split('/').at(-1)), ['select', 'select', 'select', 'add']);
-    assert.match(listText(f), /排队中/);
-    stop(f);
-    await sleep(10);
+    assert.equal(confirms, 0);
+    assert.deepEqual(f.calls.map(c => c.path.split('/').at(-1)), ['select', 'select']);
+    assert.match(listText(f), /还未选择课程/);
   } finally { f.dom.window.close(); }
 });
 
@@ -561,7 +568,7 @@ test('设置切换后仍可保存同步和异步单个间隔 1 毫秒，更多�
   let restored;
   try {
     assert.equal(script.match(/\/\/ @version\s+(\S+)/)[1], release);
-    assert.match(script, /\/\/ @author\s+july, nada\s/);
+    assert.equal(script.match(/^\/\/ @author\s+(.+)$/m)[1].trim(), 'july, nada, zongmo');
     assert.ok(f.w.document.getElementById('seu-panel').textContent.includes('ver' + release));
     f.w.document.getElementById('seu-settings-stop-button').click();
     await sleep(5);
@@ -673,6 +680,7 @@ test('Vue 复用卡片节点后，添加按钮重新绑定教学班；退选按�
   } finally { f.dom.window.close(); }
 });
 
+
 async function timetableFixture(t, stored, prepare) {
   const f = await fixture('desktop', stored, 'success', prepare);
   // Match an empty window.open popup, including Chromium's quirks-mode table defaults.
@@ -759,8 +767,8 @@ test('模拟课表区分单双周、部分重叠与未知周次，仅显示当�
 test('旧列表的时间文本可恢复；未排课、非法节次列在表格下方', async t => {
   const { open, doc, select } = await timetableFixture(t, saved({
     A: storedCourse('ready', { location: '1-4周(单) 星期一 第1-2节 测试教室<br>1-4周 星期日 第3节 测试场地' }),
-    B: storedCourse('ready', { courseName: '待排课' }),
-    C: storedCourse('ready', { courseName: '异常课', meetings: [{ day: 1, start: 4, end: 14 }] }),
+    B: storedCourse('ready', { classID: 'missing', courseName: '待排课' }),
+    C: storedCourse('ready', { classID: 'invalid', courseName: '异常课', meetings: [{ day: 1, start: 4, end: 14 }] }),
   }));
   open();
   const grid = doc.querySelector('.grid');
@@ -779,4 +787,687 @@ test('空列表仍显示完整课表，弹窗被拦截时提示用户', async t 
   w.open = () => null;
   open();
   assert.match(messages.at(-1).message, /弹窗/);
+});
+
+function managerUI(doc) {
+  const by = selector => {
+    const el = doc.querySelector(selector);
+    assert.ok(el, '找不到 ' + selector);
+    return el;
+  };
+  const click = selector => by(selector).click();
+  const choose = (selector, value) => {
+    const el = by(selector);
+    el.value = String(value);
+    assert.equal(el.value, String(value));
+    el.dispatchEvent(new doc.defaultView.Event(el.type === 'search' ? 'input' : 'change'));
+  };
+  const item = (code, action = '') => '.manager [data-code="' + code + '"] ' + action;
+  return { click, by, choose, item };
+}
+
+test('管理待选从空课表查询、添加、换班、合并、拆分、删除和撤销，保存一次生效', async t => {
+  const f = await timetableFixture(t, saved({}), w => {
+    setupAlternates(w);
+    const [one, two] = w.grablessonsVue.courseList[0].tcList;
+    one.SKSJ = [{ SKXQ: '1', KSJC: 1, JSJC: 2, SKZC: '1111', SKDD: '第一教室' }];
+    two.SKSJ = [{ SKXQ: '1', KSJC: 2, JSJC: 3, SKZC: '001111', SKDD: '第二教室' }];
+  });
+  const before = localPlan(f);
+  const [a,b,c] = ['01','02','03'].map(n => 'B09P0001' + n);
+  const { click, by, choose, item } = managerUI(f.doc);
+  f.open();
+  click('.manage-toggle');
+  choose('.manager input', '同课02');
+  assert.equal(f.doc.querySelectorAll('.manager .item').length, 1);
+  click(item(b, '.add'));
+  assert.match(by('.grid').textContent, /第二教室/);
+  click('.queue-tab');
+  click(item(b, '.replace'));
+  click(item(a, '.replace-with'));
+  assert.match(by('.grid').textContent, /第一教室/);
+  click('.catalog-tab');
+  choose(item(b, '.join'), 0);
+  click(item(c, '.add'));
+  click('.queue-tab');
+  assert.equal(f.doc.querySelectorAll('.manager .group').length, 2);
+  click(item(b, '.split'));
+  assert.equal(f.doc.querySelectorAll('.manager .group').length, 3);
+  assert.match(by('.time-warning').textContent, /第 3-4 周/);
+  choose(item(b, '.join'), 0);
+  assert.equal(f.doc.querySelector('.time-warning'), null);
+  click(item(a, '.down'));
+  click('.manager .group .move-task:nth-of-type(2)');
+  click(item(a, '.remove'));
+  click('.manager .undo');
+  assert.deepEqual(localPlan(f), before);
+  assert.equal(f.calls.length, 0);
+  assert.doesNotMatch(f.doc.documentElement.outerHTML, /fixture-secret|private-02|fixture-token/);
+  click('.manager .save');
+  assert.deepEqual(localPlan(f).tasks, [{ current:c, codes:[c] }, { current:b, codes:[b,a] }]);
+  assert.deepEqual(Object.keys(localPlan(f).alternates),[a]);
+  assert.doesNotMatch(f.w.localStorage.getItem('july'), /fixture-secret|private-02|fixture-token/);
+  assert.equal(f.w.document.querySelectorAll('.delete-button').length,2);
+  click('.grid [role=button]');
+  assert.equal(by('.manager input').value, b);
+  assert.equal(by('.manager .focus').dataset.code, b);
+  click('.group-head .remove');
+  click('.manager .save');
+  assert.deepEqual(localPlan(f).tasks,[{ current:c,codes:[c] }]);
+  click('.list [role=button]');
+  click(item(c, '.remove'));
+  click('.manager .save');
+  assert.deepEqual(localPlan(f).tasks,[]);
+  assert.match(listText(f), /还未选择课程/);
+  assert.equal(f.calls.length, 0);
+});
+
+test('管理待选一次将多组试排变为首选，保留其余备选与原有提交参数，旧课表无法覆盖', async t => {
+  const f = await timetableFixture(t, saved({}, { isCyclic: false }), w => {
+    setupElectives(w);
+    const vue = w.grablessonsVue;
+    vue.courseList[3].KCH = vue.courseList[3].tcList[0].KCH = 'B00RW004';
+    w.document.querySelectorAll('table')[3].querySelector('td').textContent = 'B00RW004';
+  });
+  const [a,b,c,d] = f.w.document.querySelectorAll('.add-course-button');
+  for (const [first, second] of [[a,b],[c,d]]) {
+    first.click();
+    second.nextElementSibling.click();
+    f.w.document.querySelector('#seu-alt-menu button').click();
+  }
+  const old = localPlan(f);
+  f.open();
+  const stale = new JSDOM('').window;
+  t.after(() => stale.close());
+  f.w.open = () => stale;
+  f.open();
+  const oldUI = managerUI(stale.document);
+  oldUI.click('.manage-toggle');
+  oldUI.click('.manager .item .remove');
+  const {click, choose, by} = managerUI(f.doc);
+  choose('.trials label:nth-of-type(1) select',1);
+  choose('.trials label:nth-of-type(2) select',1);
+  click('.manage-toggle');
+  click('.manager .promote');
+  assert.deepEqual(localPlan(f),old);
+  assert.equal(by('.manager .save').disabled,false);
+  click('.manager .save');
+  const updated = localPlan(f);
+  assert.deepEqual(updated.tasks,old.tasks.map(r=>({current:r.codes[1], codes:[...r.codes].reverse()})));
+  assert.equal(f.calls.length,0);
+  oldUI.click('.manager .save');
+  assert.match(oldUI.by('.manager .error').textContent,/变化/);
+  assert.deepEqual(localPlan(f),updated);
+  oldUI.click('.manager .reload');
+  assert.match(oldUI.by('.manager .item').textContent,/示例课乙/);
+  start(f);
+  await sleep(55);
+  const adds=f.calls.filter(c=>c.path.endsWith('/add'));
+  assert.equal(adds.length,1);
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(adds[0].body)),
+    {clazzId:'class-B00CX002', clazzType:'XGKC', secretVal:'private-B00CX002'});
+});
+
+test('管理待选只在手动读取时查询课程列表，分页后保持课程类别与任务，课程信息不含凭据', async t => {
+  const f = await timetableFixture(t, saved({}), w => {
+    w.grablessonsVue.menuData.menuList.push({teachingClassType:'TYKC'});
+    const fetch=w.fetch;
+    w.fetch=async (url, options)=>{
+      await fetch(url,options);
+      assert.ok(url.endsWith('/list'));
+      const body=JSON.parse(options.body);
+      assert.equal(body.teachingClassType,'TYKC');
+      const seq=body.pageNumber === 1 ? '101' : '102';
+      return response({total:21,rows:[{KCH:'B18M0040',KCM:'体育',tcList:[{...teacher,
+        KXH:seq,TYXMMC:'网球课',JXBID:'class-'+seq,secretVal:'extra-secret'}]}]});
+    };
+  });
+  f.open();
+  const {click, choose, item, by} = managerUI(f.doc);
+  click('.manage-toggle');
+  choose('.pages select','TYKC');
+  assert.equal(f.calls.length,0);
+  click('.manager .fetch');
+  await sleep(20);
+  assert.match(by('.manager .item').textContent,/网球课/);
+  click(item('B18M0040101','.add'));
+  click('.pages .next');
+  await sleep(20);
+  choose(item('B18M0040102','.join'),0);
+  click('.manager .save');
+  assert.equal(localPlan(f).enrollDict.B18M0040101.courseType,'TYKC');
+  assert.equal(localPlan(f).alternates.B18M0040102.sequence,'102');
+  assert.deepEqual(f.calls.map(c=>JSON.parse(c.body).pageNumber),[1,2]);
+  assert.doesNotMatch(f.doc.documentElement.outerHTML+f.w.localStorage.getItem('july'),/extra-secret|fixture-token/);
+});
+
+test('管理待选保留只读任务、其他轮次、无关输入和迟到回执，禁止暂停或待核实组被覆盖', async t => {
+  const state = JSON.parse(saved({
+    A01:storedCourse('paused',{classID:'pause',courseName:'暂停课'}),
+    B01:storedCourse('unknown',{classID:'uncertain',courseName:'待核实课'}),
+    C01:storedCourse('ready',{classID:'else',courseName:'旧轮次',courseBatch:'other'}),
+  }));
+  const f = await timetableFixture(t, JSON.stringify(state));
+  f.open();
+  const {click,by,item} = managerUI(f.doc);
+  click('.manage-toggle');
+  assert.equal(f.doc.querySelectorAll('.manager .lock').length,2);
+  assert.equal(f.doc.querySelectorAll('.manager .item button').length,0);
+  assert.doesNotMatch(by('.manager').textContent,/旧轮次/);
+  const input = f.w.document.getElementById('seu-input-box');
+  input.value='B09P000101 Z991234501';
+  click('.catalog-tab');
+  click(item('B09P000101','.add'));
+  click('.save');
+  assert.equal(input.value,'Z991234501');
+  const updated=localPlan(f);
+  assert.equal(updated.enrollDict.A01.status,'paused');
+  assert.equal(updated.enrollDict.B01.status,'unknown');
+  assert.equal(updated.enrollDict.C01.courseBatch,'other');
+  assert.ok(updated.enrollDict.B09P000101);
+  click(item('B09P000101','.remove'));
+  pushResult(f.w, f.w.grablessonsVue.sock, 'uncertain');
+  click('.save');
+  assert.match(by('.manager .error').textContent,/变化/);
+  assert.ok(!localPlan(f).enrollDict.B01);
+  assert.ok(localPlan(f).enrollDict.B09P000101);
+  assert.equal(f.calls.length,0);
+});
+
+test('管理待选重新载入也不会覆盖另一选课标签页保存的新列表', async t => {
+  const f = await timetableFixture(t, saved({}), setupAlternates);
+  buttonsFor(f, '01').click();
+  f.open();
+  const { click, by } = managerUI(f.doc);
+  click('.manage-toggle');
+  const external = JSON.stringify({ ...localPlan(f), tasks: [], enrollDict: {} });
+  f.w.localStorage.setItem('july', external);
+  click('.manager .reload');
+  click('.manager .item .remove');
+  click('.manager .save');
+  assert.match(by('.manager .error').textContent, /其他页面/);
+  assert.equal(f.w.localStorage.getItem('july'), external);
+  assert.match(listText(f), /测试课程/);
+  assert.equal(f.calls.length, 0);
+});
+
+test('管理待选调整三班优先级后保留未选中的相对顺序，刷新后仍按新顺序展示', async t => {
+  const f = await timetableFixture(t, saved({}), setupAlternates);
+  buttonsFor(f,'01').click();
+  chooseBackup(f,'02');
+  chooseBackup(f,'03');
+  f.open();
+  const { click, by, choose, item } = managerUI(f.doc);
+  const [a,b,c] = ['01','02','03'].map(n => 'B09P0001' + n);
+  choose('.trials select', 2);
+  click('.manage-toggle');
+  click('.manager .promote');
+  assert.deepEqual([...f.doc.querySelectorAll('.manager .item')].map(el => el.dataset.code), [c,a,b]);
+  click(item(b,'.up'));
+  assert.equal(by('.trials select').value, '0');
+  assert.equal(localPlan(f).tasks[0].current, a);
+  click('.manager .save');
+  const stored = f.w.localStorage.getItem('july');
+  const restored = await timetableFixture(t, stored, setupAlternates);
+  restored.open();
+  assert.deepEqual(localPlan(restored).tasks, [{ current:c, codes:[c,b,a] }]);
+  assert.match(restored.doc.querySelector('.trials select').selectedOptions[0].textContent, /首选.*03 班/);
+  assert.equal(f.calls.length + restored.calls.length, 0);
+});
+
+test('管理待选主动批量采用已递补的当前班时，只有可编辑的组会改变首选', async t => {
+  const item = (no, seq, state) => storedCourse(state, {
+    classID: no + seq, courseNo: no, sequence: seq, courseName: no,
+  });
+  const state = JSON.parse(saved({
+    A02: item('A', '02', 'ready'), B02: item('B', '02', 'paused'),
+  }));
+  state.alternates = { A01: item('A', '01', 'ready'), B01: item('B', '01', 'ready') };
+  state.tasks = ['A', 'B'].map(n => ({ current:n + '02', codes:[n + '01', n + '02'] }));
+  const f = await timetableFixture(t, JSON.stringify(state));
+  f.open();
+  const { click, by, choose } = managerUI(f.doc);
+  click('.manage-toggle');
+  choose('.trials label:nth-of-type(2) select', 0);
+  assert.match(by('.manager .promote').textContent, /1 组/);
+  click('.manager .promote');
+  assert.deepEqual(localPlan(f).tasks, state.tasks);
+  click('.manager .save');
+  assert.deepEqual(localPlan(f).tasks, [{current:'A02', codes:['A02','A01']}, state.tasks[1]]);
+  assert.equal(localPlan(f).enrollDict.B02.status, 'paused');
+  assert.equal(f.calls.length, 0);
+});
+
+test('管理待选写入失败、切换轮次及关闭原页面时不改主列表', async t => {
+  const f = await timetableFixture(t,saved({}),setupAlternates);
+  buttonsFor(f,'01').click();
+  f.open();
+  const {click, by} = managerUI(f.doc);
+  click('.manage-toggle');
+  click('.manager .item .remove');
+  const old=localPlan(f);
+  const store=f.w.Storage.prototype.setItem;
+  f.w.Storage.prototype.setItem=()=>{throw new Error('quota')};
+  click('.manager .save');
+  assert.match(by('.manager .error').textContent,/存储/);
+  f.w.Storage.prototype.setItem=store;
+  assert.deepEqual(localPlan(f),old);
+  assert.match(listText(f), /测试课程/);
+  f.w.grablessonsVue.lcParam.currentBatch.code='new';
+  click('.manager .save');
+  assert.match(by('.manager .error').textContent,/切换轮次/);
+  f.w.grablessonsVue.lcParam.currentBatch.code='fixture-batch';
+  f.w.dispatchEvent(new f.w.Event('pagehide'));
+  click('.manager .save');
+  assert.match(by('.manager .error').textContent,/原选课页/);
+  assert.deepEqual(localPlan(f),old);
+  assert.equal(f.calls.length,0);
+});
+
+function setupAlternates(w) {
+  const c = w.grablessonsVue.courseList[0];
+  const first = w.document.querySelector('.jxb-card');
+  for (const sequence of ['02', '03']) {
+    c.tcList.push({ ...teacher, KXH: sequence, SKJS: '同课' + sequence, secretVal: 'private-' + sequence, JXBID: 'class-' + sequence });
+    const copy = first.cloneNode(true);
+    copy.querySelector('.one-row').textContent = '[' + sequence + '] 同课' + sequence;
+    first.parentElement.append(copy);
+  }
+}
+const buttonsFor = (f, seq) => f.w.document.querySelector('[data-seu-course-code="B09P0001' + seq + '"]');
+const chooseBackup = (f, seq, target = '01') => {
+  buttonsFor(f, seq).nextElementSibling.click();
+  f.w.document.querySelector('[data-seu-target="B09P0001' + target + '"]').click();
+};
+const localPlan = f => JSON.parse(f.w.localStorage.getItem('july'));
+const details = f => [...f.w.document.querySelectorAll('#seu-list-wrap button')].find(b => b.textContent === '更多').click();
+const editClick = (f, text, idx = 0) => [...f.w.document.querySelectorAll('.seu-temp button')].filter(b => b.textContent === text)[idx].click();
+
+test('课表试排只影响当前预览，切换后仍按原顺序提交，未排课、冲突和打印同步更新', async t => {
+  const f = await timetableFixture(t, saved({}, { isCyclic: false }), w => {
+    setupAlternates(w);
+    const [one, two, three] = w.grablessonsVue.courseList[0].tcList;
+    one.SKSJ = [{ SKXQ: '1', KSJC: 1, JSJC: 2, SKZC: '11' }];
+    two.SKSJ = [{ SKXQ: '1', KSJC: 2, JSJC: 3, SKZC: '0111' }];
+    three.SKSJ = [{ SKXQ: '1', KSJC: 3, JSJC: 4, SKZC: '011' }];
+  });
+  buttonsFor(f, '01').click();
+  chooseBackup(f, '02');
+  buttonsFor(f, '03').click();
+  const stored = f.w.localStorage.getItem('july');
+  f.open();
+  const grid = f.doc.querySelector('.grid');
+  const trial = f.doc.querySelector('.trials select');
+  assert.match(grid.textContent, /测试课程-01/);
+  assert.doesNotMatch(grid.textContent, /测试课程-02/);
+  assert.equal(grid.querySelectorAll('.conflict').length, 0);
+  assert.equal(f.doc.querySelector('[aria-label="选择教学周"]').options.length, 5);
+  f.select(2);
+  trial.value = '1';
+  trial.dispatchEvent(new f.preview.Event('change'));
+  assert.equal(f.doc.querySelector('[aria-label="选择教学周"]').value, '2');
+  assert.doesNotMatch(grid.textContent, /测试课程-01/);
+  assert.match(grid.textContent, /测试课程-02/);
+  assert.equal(grid.querySelectorAll('.conflict').length, 2);
+  let printed = '';
+  f.preview.print = () => { printed = f.doc.querySelector('.toolbar small').textContent; };
+  f.doc.querySelector('.toolbar button').click();
+  assert.match(printed, /第 2 周.*含试排/);
+  f.doc.querySelector('.trials button').click();
+  assert.equal(trial.value, '0');
+  assert.equal(grid.querySelectorAll('.conflict').length, 0);
+  trial.value = '1';
+  trial.dispatchEvent(new f.preview.Event('change'));
+  assert.equal(f.w.localStorage.getItem('july'), stored);
+  assert.equal(f.calls.length, 0);
+  start(f);
+  await sleep(60);
+  const adds = f.calls.filter(c => c.path.endsWith('/add'));
+  assert.equal(adds.length, 1);
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(adds[0].body)),
+    { clazzType: 'TJKC', clazzId: teacher.JXBID, secretVal: teacher.secretVal });
+  assert.match(grid.textContent, /测试课程-02/);
+  assert.doesNotMatch(f.doc.documentElement.outerHTML, /private-|fixture-secret|fixture-token/);
+});
+
+test('恢复 3.6.0 备选和 3.5.3 课表数据，已递补的组从当前班开始试排', async t => {
+  const plan = JSON.parse(saved({
+    B18M004002: storedCourse('paused', {
+      courseType: 'TYKC', classID: 'p2', courseNo: 'B18M0040', courseName: '体育', sequence: '02',
+      projectName: '网球', meetings: [{ day: 2, start: 1, end: 2, mask: '11' }],
+    }),
+    D123456701: storedCourse('ready', {
+      classID: 'previous', courseName: '旧版课程', number: 'D1234567', section: '01',
+    }),
+  }));
+  plan.version = 360;
+  plan.alternates = { B18M004001: storedCourse('ready', {
+    courseType: 'TYKC', classID: 'p1', courseNo: 'B18M0040', courseName: '体育', sequence: '01', projectName: '篮球',
+  }) };
+  plan.tasks = [{ current: 'B18M004002', codes: ['B18M004001', 'B18M004002'] }];
+  const f = await timetableFixture(t, JSON.stringify(plan));
+  f.open();
+  const trial = f.doc.querySelector('.trials select');
+  const grid = f.doc.querySelector('.grid');
+  const list = f.doc.querySelector('.list');
+  assert.equal(trial.value, '1');
+  assert.match(grid.textContent, /网球-02/);
+  assert.match(list.textContent, /D1234567旧版课程-01/);
+  assert.doesNotMatch(list.textContent, /篮球/);
+  trial.value = '0';
+  trial.dispatchEvent(new f.preview.Event('change'));
+  assert.doesNotMatch(grid.textContent, /网球/);
+  assert.match(list.textContent, /篮球-01/);
+  f.doc.querySelector('.trials button').click();
+  assert.equal(trial.value, '1');
+  assert.doesNotMatch(list.textContent, /篮球/);
+  assert.equal(localPlan(f).tasks[0].current, 'B18M004002');
+  assert.equal(f.calls.length, 0);
+});
+
+test('实际安装包按 TJKC 抓包结构直接换班，业务成功后等待无请求编号的推送', async () => {
+  const f = await fixture('desktop', saved({}, { isCyclic: false }), 'queued', w => {
+    setupAlternates(w);
+    const timer = w.setTimeout.bind(w);
+    w.setTimeout = (fn, ms, ...args) => timer(fn, ms === 1000 ? 12 : ms, ...args);
+  });
+  try {
+    const fetch = f.w.fetch;
+    f.w.fetch = async (url, options) => {
+      const result = await fetch(url, options);
+      if (!url.endsWith('/add')) return result;
+      const first = new URLSearchParams(options.body).get('clazzId') === teacher.JXBID;
+      return {ok:true,status:200,url,redirected:false,json:async()=>first ?
+        {code:500,msg:'课容量已满',data:null} : {code:200,msg:'操作成功',data:null}};
+    };
+    buttonsFor(f,'01').click();
+    chooseBackup(f,'02');
+    chooseBackup(f,'03');
+    start(f);
+    for (let i=0; i<80 && !listText(f).includes('排队中'); i++) await sleep(10);
+    assert.match(listText(f), /排队中/);
+    assert.equal(localPlan(f).tasks[0].current,'B09P000102');
+    assert.deepEqual(f.calls.filter(c => c.path.endsWith('/add')).map(c => Object.fromEntries(new URLSearchParams(c.body))), [
+      {clazzType:'TJKC',clazzId:teacher.JXBID,secretVal:teacher.secretVal},
+      {clazzType:'TJKC',clazzId:'class-02',secretVal:'private-02'},
+    ]);
+    const push = clazzId => f.w.grablessonsVue.sock.dispatchEvent(new f.w.MessageEvent('message',
+      { data:JSON.stringify({ code:200,msg:'选课成功',data:{clazzId,operationType:'1',YXRS:103} }) }));
+    push(teacher.JXBID);
+    assert.equal(localPlan(f).tasks[0].current,'B09P000102');
+    push('class-02');
+    assert.deepEqual(localPlan(f).tasks,[]);
+    assert.equal(f.calls.filter(c=>c.path.endsWith('/add')).length,2);
+  } finally { f.w.close(); }
+});
+
+test('重定向、切换批次、手动停止后的迟到满员响应不能驱动下一班', async () => {
+  for (const action of ['redirect','batch','stop']) {
+    const f = await fixture('mobile',saved({}, { isCyclic:false }),'queued',setupAlternates);
+    try {
+      const fetch = f.w.fetch;
+      let release;
+      f.w.fetch = async (url,options) => {
+        const result = await fetch(url, options);
+        if (!url.endsWith('/add')) return result;
+        return new Promise(resolve => {
+          release = () => resolve({ok:true,status:200,url,redirected:action === 'redirect',
+            json:async()=>({code:500,msg:'课容量已满',data:null})});
+        });
+      };
+      buttonsFor(f,'01').click();
+      chooseBackup(f,'02');
+      start(f);
+      for (let i=0; i<60 && !release; i++) await sleep(10);
+      if (action === 'batch') f.w.grablessonsVue.lcParam.currentBatch.code = 'other';
+      if (action === 'stop') stop(f);
+      release();
+      await sleep(45);
+      assert.equal(localPlan(f).tasks[0].current, 'B09P000101',action);
+      assert.equal(f.calls.filter(c=>c.path.endsWith('/add')).length,1);
+      if (action === 'stop') assert.match(listText(f), /已暂停/);
+    } finally { f.w.close(); }
+  }
+});
+
+function setupElectives(w) {
+  const vue = w.grablessonsVue;
+  vue.teachingClassType = 'XGKC';
+  vue.menuData.menuList.push({ teachingClassType: 'XGKC' });
+  const ids = ['B00CX001', 'B00CX002', 'B00RW003', 'B00CX004'];
+  const mobile = !!w.document.querySelector('.el-collapse-item');
+  const host = w.document.getElementById('xsxkapp');
+  host.innerHTML = ids.map(id => mobile ?
+    `<div class="el-collapse-item"><div class="el-collapse-item__header">${id}</div>${card}</div>` :
+    `<table><tbody><tr><td>${id}</td></tr><tr><td class="el-table__expanded-cell">${card}</td></tr></tbody></table>`
+  ).join('');
+  vue.courseList = ids.map((KCH, i) => {
+    const row = { ...teacher, KCH, KCM: '示例课' + '甲乙丙丁'[i], JXBID: 'class-' + KCH, secretVal: 'private-' + KCH };
+    return mobile ? row : { KCH, KCM: row.KCM, tcList: [row] };
+  });
+}
+
+test('模拟课表能区分同类通选课，每组只显示所试排的课程', async t => {
+  const f = await timetableFixture(t, saved({}), setupElectives);
+  const [a, b, other] = f.w.document.querySelectorAll('.add-course-button');
+  a.click();
+  b.nextElementSibling.click();
+  f.w.document.querySelector('#seu-alt-menu button').click();
+  other.click();
+  f.open();
+  const trial = f.doc.querySelector('.trials select');
+  assert.deepEqual([...trial.options].map(o => o.textContent.match(/B00\w+/)[0]), ['B00CX001', 'B00CX002']);
+  const list = f.doc.querySelector('.list');
+  assert.match(list.textContent, /示例课甲.*示例课丙/);
+  assert.doesNotMatch(list.textContent, /示例课乙/);
+  trial.value = '1';
+  trial.dispatchEvent(new f.preview.Event('change'));
+  assert.match(list.textContent, /示例课乙.*示例课丙/);
+  assert.doesNotMatch(list.textContent, /示例课甲/);
+  assert.equal(localPlan(f).tasks[0].current, 'B00CX00101');
+  assert.equal(f.calls.length, 0);
+});
+
+for (const layout of ['mobile', 'desktop']) test(layout + '：通选课同班号和同教师能按课程号手动合组、重排及刷新', async () => {
+  const f = await fixture(layout, saved({}, { isCyclic: false }), 'queued', setupElectives);
+  let restored;
+  try {
+    const doc = f.w.document;
+    const [a, b, other, d] = doc.querySelectorAll('.add-course-button');
+    assert.equal(doc.querySelectorAll('.seu-alt-toggle').length, 0);
+    a.click();
+    assert.equal(other.nextElementSibling, null);
+    b.click();
+    assert.equal(localPlan(f).tasks.length, 2);
+    d.nextElementSibling.click();
+    const choices = [...doc.querySelectorAll('#seu-alt-menu button')];
+    assert.equal(choices.length, 2);
+    assert.match(choices[0].textContent, /B00CX001 示例课甲 \[01\]/);
+    assert.match(choices[1].textContent, /B00CX002 示例课乙 \[01\]/);
+    choices[0].click();
+    assert.equal(other.nextElementSibling, null);
+    other.click();
+    details(f);
+    const select = doc.querySelector('#seu-alt-edit select');
+    assert.deepEqual([...select.options].map(o => o.value), ['', 'B00CX00201']);
+    select.value = 'B00CX00201';
+    select.dispatchEvent(new f.w.Event('change'));
+    editClick(f, '↑', 1);
+    editClick(f, '保存');
+    const groups = [{ current: 'B00CX00401', codes: ['B00CX00401', 'B00CX00101', 'B00CX00201'] },
+      { current: 'B00RW00301', codes: ['B00RW00301'] }];
+    assert.deepEqual(localPlan(f).tasks, groups);
+    assert.match(listText(f), /示例课丁 B00CX004 \[01\] \+2/);
+    assert.equal(f.calls.length, 0);
+    assert.doesNotMatch(f.w.localStorage.getItem('july'), /private-|fixture-token/);
+    restored = await fixture(layout, f.w.localStorage.getItem('july'), 'queued', setupElectives);
+    assert.deepEqual(localPlan(restored).tasks, groups);
+    assert.equal(restored.calls.length, 0);
+    start(restored);
+    await sleep(45);
+    const adds = restored.calls.filter(c => c.path.endsWith('/add'));
+    assert.equal(adds.length, 1);
+    assert.deepEqual(Object.fromEntries(new URLSearchParams(adds[0].body)),
+      { clazzType: 'XGKC', clazzId: 'class-B00CX004', secretVal: 'private-B00CX004' });
+    stop(restored);
+    await sleep(15);
+  } finally { f.w.close(); restored?.w.close(); }
+});
+
+for (const delayed of [false, true]) test('通选课核实显示实际已选的备选课程，保留未入组同类课程的独立性 / ' + (delayed ? '排队超时' : '启动时'), async () => {
+  const f = await fixture('desktop', saved({}, { isCyclic: false }), 'queued', w => {
+    setupElectives(w);
+    const timer = w.setTimeout.bind(w);
+    w.setTimeout = (fn, ms, ...args) => timer(fn, ms === 20000 ? 20 : ms, ...args);
+  });
+  try {
+    const [a, b] = f.w.document.querySelectorAll('.add-course-button');
+    a.click();
+    b.nextElementSibling.click();
+    f.w.document.querySelector('#seu-alt-menu button').click();
+    let checks = 0;
+    const fetch = f.w.fetch;
+    f.w.fetch = async (url, options) => {
+      const result = await fetch(url, options);
+      if (!url.endsWith('/select')) return result;
+      if (delayed && checks++ === 0) return response([{ JXBID: 'class-B00CX004' }]);
+      return response([{ JXBID: 'class-B00CX002' }]);
+    };
+    start(f);
+    await sleep(110);
+    assert.deepEqual(localPlan(f).tasks, []);
+    assert.equal(f.calls.filter(c => c.path.endsWith('/add')).length, delayed ? 1 : 0);
+    assert.match(f.messages.at(-1).message, /示例课乙 B00CX002/);
+    assert.doesNotMatch(f.messages.at(-1).message, /示例课甲/);
+  } finally { f.w.close(); }
+});
+
+test('恢复期间收到成功回执后，后到的搜索结果不应复活本组任何教学班', async () => {
+  const state = JSON.parse(saved({ B09P000101: storedCourse('unknown', { courseNo: 'B09P0001', sequence: '01' }) }, { enableSearch: true }));
+  state.tasks = [{ current: 'B09P000101', codes: ['B09P000101', 'B09P000102'] }];
+  state.alternates = { B09P000102: storedCourse('ready', { courseNo: 'B09P0001', sequence: '02', classID: 'class-02' }) };
+  let finish;
+  const f = await fixture('mobile', JSON.stringify(state), 'queued', w => {
+    setupAlternates(w);
+    const vue = w.grablessonsVue, rows = vue.courseList;
+    vue.courseList = [];
+    const timer = w.setTimeout.bind(w);
+    w.setTimeout = (fn, ms, ...args) => timer(fn, ms === 1000 ? 1 : ms, ...args);
+    w.fetch = () => new Promise(resolve => { finish = () => resolve(response({ rows, total: 1 })); });
+  });
+  try {
+    pushResult(f.w);
+    assert.equal(localPlan(f).tasks.length, 0);
+    finish();
+    await sleep(35);
+    assert.deepEqual(localPlan(f).tasks, []);
+    assert.deepEqual(localPlan(f).alternates, {});
+    assert.equal(f.w.document.getElementById('seu-input-box').value, '');
+  } finally { f.w.close(); }
+});
+
+test('同课默认独立，通过下拉指定归属，重复点击不会把备选变成独立任务', async () => {
+  const f = await fixture('desktop', saved({}), 'queued', setupAlternates);
+  try {
+    assert.equal(f.w.document.querySelectorAll('.seu-alt-toggle').length, 0);
+    buttonsFor(f, '01').click();
+    buttonsFor(f, '02').click();
+    assert.equal(localPlan(f).tasks.length, 2);
+    buttonsFor(f, '03').nextElementSibling.click();
+    assert.equal(f.w.document.querySelectorAll('#seu-alt-menu button').length, 2);
+    f.w.document.querySelector('[data-seu-target="B09P000102"]').click();
+    buttonsFor(f, '03').click();
+    assert.deepEqual(localPlan(f).tasks.map(t => t.codes), [['B09P000101'], ['B09P000102', 'B09P000103']]);
+    assert.equal(f.w.document.querySelectorAll('.delete-button').length, 2);
+    assert.match(listText(f), /\+1/);
+    assert.equal(f.calls.length, 0);
+    assert.doesNotMatch(f.w.localStorage.getItem('july'), /private-|fixture-secret|fixture-token/);
+  } finally { f.w.close(); }
+});
+
+test('更多支持取消、调整首选、独立和转入已有班，刷新保留顺序和单个任务，删除整组', async () => {
+  const f = await fixture('mobile', saved({}), 'queued', setupAlternates);
+  let restored;
+  try {
+    buttonsFor(f, '01').click();
+    chooseBackup(f, '02');
+    buttonsFor(f, '03').click();
+    const before = localPlan(f).tasks;
+    details(f);
+    editClick(f, '↑', 1);
+    editClick(f, '取消');
+    assert.deepEqual(localPlan(f).tasks, before);
+    details(f);
+    editClick(f, '↑', 1);
+    const field = f.w.document.querySelector('#seu-alt-edit select');
+    field.value = 'B09P000103';
+    field.dispatchEvent(new f.w.Event('change'));
+    editClick(f, '保存');
+    const primary = 'B09P000102';
+    assert.deepEqual(localPlan(f).tasks, [{ current: primary, codes: [primary, 'B09P000101', 'B09P000103'] }]);
+    restored = await fixture('mobile', f.w.localStorage.getItem('july'), 'queued', setupAlternates);
+    assert.deepEqual(localPlan(restored).tasks, localPlan(f).tasks);
+    assert.match(listText(restored), /\[02\] \+2/);
+    details(restored);
+    editClick(restored, '独立', 2);
+    editClick(restored, '保存');
+    assert.equal(localPlan(restored).tasks.length, 2);
+    restored.w.document.querySelector('.delete-button').click();
+    assert.deepEqual(Object.keys(localPlan(restored).enrollDict), ['B09P000103']);
+    assert.deepEqual(localPlan(restored).alternates, {});
+    assert.equal(restored.calls.length, 0);
+  } finally { f.w.close(); restored?.w.close(); }
+});
+
+test('校园脚本不接受模拟协议，已选备选班使整组结束且不再提交', async () => {
+  const f = await fixture('desktop', saved({}, { isCyclic: false }), 'queued', setupAlternates);
+  try {
+    assert.doesNotMatch(script, /DEMO_FULL|previewStorage|previewOrigin/);
+    buttonsFor(f, '01').click();
+    chooseBackup(f, '02');
+    start(f);
+    await sleep(30);
+    assert.ok(buttonsFor(f, '03').disabled);
+    const vue = f.w.grablessonsVue;
+    vue.sock.dispatchEvent(new f.w.MessageEvent('message', { data: JSON.stringify({
+      code: 'DEMO_FULL', msg: '容量已满', data: { operationType: '1', batchId: 'fixture-batch',
+        clazzId: teacher.JXBID, SFYM: '1', requestId: 'demo', final: true },
+    }) }));
+    await sleep(15);
+    assert.equal(localPlan(f).tasks[0].current, 'B09P000101');
+    stop(f);
+    await sleep(15);
+    const fetch = f.w.fetch;
+    f.w.fetch = async (url, options) => { await fetch(url, options); return response([{ JXBID: 'class-02' }]); };
+    start(f);
+    await sleep(20);
+    assert.deepEqual(localPlan(f).tasks, []);
+    assert.equal(f.calls.filter(x => x.path.endsWith('/add')).length, 1);
+  } finally { f.w.close(); }
+});
+
+test('待核实按间隔自动查询，其他课程继续；已选列表迟到时无需弹窗或再次开始', async () => {
+  const f = await fixture('mobile', saved({ B09P000101: storedCourse('unknown') }, { isCyclic: false }), 'queued', w => {
+    setupAlternates(w);
+    const original = w.setTimeout.bind(w);
+    w.setTimeout = (fn, ms, ...args) => original(fn, ms === 2000 ? 85 : ms, ...args);
+  });
+  try {
+    const fetch = f.w.fetch;
+    let checks = 0, prompts = 0;
+    f.w.grablessonsVue.$confirm = async () => { prompts++; };
+    f.w.fetch = async (url, options) => {
+      const outcome = await fetch(url, options);
+      if (url.endsWith('/select') && ++checks >= 2) return response([{ JXBID: teacher.JXBID }]);
+      return outcome;
+    };
+    buttonsFor(f, '02').click();
+    start(f);
+    await sleep(200);
+    assert.equal(prompts, 0);
+    assert.equal(localPlan(f).enrollDict.B09P000101, undefined);
+    assert.deepEqual(f.calls.filter(c => c.path.endsWith('/add')).map(c => new URLSearchParams(c.body).get('clazzId')), ['class-02']);
+    stop(f);
+    await sleep(15);
+  } finally { f.w.close(); }
 });

@@ -1,25 +1,91 @@
   // Embedded inside the userscript, after the retained v3 UI definitions.
   let searching = false;
+  let lastSavedPlan;
   let runController = null;
   let runPromise = null;
   let attachedSocket = null;
   let socketBatch = '';
   const controllers = new Set();
+  let checkTimer;
+  let checkGeneration = 0;
+  const recheckDelays = [2000, 5000, 10000];
+  function cancelRechecks() {
+    clearTimeout(checkTimer);
+    checkGeneration++;
+  }
+  // One selected-list read covers all uncertain tasks. A missing entry is never
+  // evidence of failure. This path never submits a class or changes priority.
+  function scheduleRecheck(batch, step = 0) {
+    if (step >= recheckDelays.length || batchId() !== batch || shouldStop) return;
+    const unknown = () => plan.active(batch).filter(code => enrollDict[code].status === 'unknown');
+    if (!unknown().length) return;
+    clearTimeout(checkTimer);
+    const generation = ++checkGeneration;
+    checkTimer = setTimeout(async () => {
+      if (generation !== checkGeneration || batch !== batchId() || !unknown().length) return;
+      const tasks = unknown().map(code => plan.taskFor(code));
+      try {
+        const selected = await selectedClasses(batch);
+        if (generation !== checkGeneration || batch !== batchId()) return;
+        for (const task of tasks) {
+          if (!plan.tasks.includes(task) || enrollDict[task.current]?.status !== 'unknown') continue;
+          finishIfSelected(task, selected);
+        }
+      } catch (error) {
+        if (generation !== checkGeneration || error.definitive) return;
+      }
+      if (generation === checkGeneration) scheduleRecheck(batch, step + 1);
+    }, recheckDelays[step]);
+  }
+  function removeTask(task) {
+    for (const code of task.codes) ledger.records.delete(core.keyOf(enrollDict[code]));
+    const keep = code => !task.codes.includes(code);
+    settings.savedCourseCodes = core.parseCodes(settings.savedCourseCodes).filter(keep).join(' ');
+    const input = document.getElementById('input-box');
+    if (input && core.parseCodes(input.value).some(code => !keep(code))) {
+      input.value = core.parseCodes(input.value).filter(keep).join(' ');
+    }
+    plan.remove(task);
+  }
+  function finishIfSelected(task, selected) {
+    const course = plan.selectedCourse(task, selected);
+    if (!course) return;
+    removeTask(task);
+    tip({ type: 'success', message: `${methods.displayCourse(course)} 已在官网已选列表中，已跳过`, duration: 3000 });
+    methods.saveData();
+    Components.reloadList();
+    Components.refreshAlternates();
+    methods.updateUIState();
+  }
   const labels = { ready: '', submitting: '提交中', queued: '排队中', paused: '已暂停', unknown: '待核实', failed: '失败', cancelled: '已取消' };
+  // Display only. The last conflict stays readable while the same class retries.
+  const serverConflicts = new WeakMap();
   const ledger = new core.Ledger(record => {
-    const entry = Object.entries(enrollDict).find(([, course]) => core.keyOf(course) === core.keyOf(record.course));
+    const entry = Object.entries(enrollDict).find(([, course]) => course === record.course);
     if (!entry) return;
     const [key, course] = entry;
+    const task = plan.taskFor(key);
+    if (!task || task.current !== key) return;
     course.status = record.state;
     course.message = record.message;
+    if (record.state === 'failed' && typeof record.message === 'string' &&
+        /冲突|撞课|(?:时间|时段|课程|上课).*(?:重叠|相撞)/.test(record.message)) {
+      serverConflicts.set(course, record.message);
+    } else if (['success', 'failed', 'cancelled'].includes(record.state)) {
+      serverConflicts.delete(course);
+    }
     if (record.state === 'paused') course.pausedAt = Date.now();
     else delete course.pausedAt;
     if (record.state === 'success') {
-      delete enrollDict[key];
-      tip({ type: 'success', message: `${course.courseName}：已确认选课成功`, duration: 3000 });
-    } else if (['failed', 'unknown'].includes(record.state)) {
+      removeTask(task);
+      Components.refreshAlternates();
+      tip({ type: 'success', message: `${methods.displayCourse(record.verifiedCourse || course)} 已确认选课成功`, duration: 3000 });
+    } else if (record.state === 'unknown') {
+      scheduleRecheck(course.courseBatch);
+    } else if (record.state === 'failed' && !serverConflicts.has(course) && (!record.confirmedFull || task.codes.length === 1)) {
       tip({ type: 'warning', message: `${course.courseName}：${record.message}`, duration: 4000 });
     }
+    if (record.state === 'failed' && !isRunning) Components.refreshAlternates();
     methods.saveData();
     Components.reloadList();
     methods.updateUIState();
@@ -91,6 +157,11 @@
         runController?.abort();
         throw new Error('官网响应结构变化，已停止');
       }
+      if (path === '/elective/clazz/add' && !shouldStop && !runController?.signal.aborted && !controller.signal.aborted &&
+          !response.redirected && (!response.url || response.url === base.origin + '/xsxk' + path) &&
+          batch === batchId()) {
+        return core.addReply(body, response.status, batch, data.clazzId);
+      }
       return body;
     } finally {
       clearTimeout(timer);
@@ -118,15 +189,9 @@
   async function reconcile(batch, signal) {
     const selected = await selectedClasses(batch);
     if (signal.aborted) return;
-    for (const [key, course] of Object.entries(enrollDict)) {
-      if (course.courseBatch !== batch || !selected.has(String(course.classID))) continue;
-      delete enrollDict[key];
-      ledger.records.delete(core.keyOf(course));
-      tip({ type: 'success', message: `${course.courseName} 已在官网已选列表中，已跳过`, duration: 3000 });
+    for (const task of [...plan.tasks]) {
+      if (enrollDict[task.current].courseBatch === batch) finishIfSelected(task, selected);
     }
-    methods.saveData();
-    Components.reloadList();
-    methods.updateUIState();
   }
 
   async function confirmAction(message) {
@@ -152,29 +217,24 @@
         merge(settings, raw.settings);
       }
       normalizeSettings();
-      let restoreCodes = [];
-      if (raw?.enrollDict && typeof raw.enrollDict === 'object') {
-        for (const [code, saved] of Object.entries(raw.enrollDict)) {
-          if (!saved || typeof saved !== 'object') continue;
-          const { secretVal, token, ...course } = saved;
-          course.courseBatch = String(course.courseBatch || '');
-          if (!/^[A-Z0-9]+$/i.test(code) || !course.classID) continue;
-          course.status = core.savedState(course.status);
-          course.message = course.status === 'paused' ? '已暂停' : course.status === 'unknown' ? '上次提交结果待核实' : '需要重新获取当前会话课程信息';
-          enrollDict[code] = course;
-          if (core.pending(course.status)) ledger.restore(course);
-          if (course.courseBatch === batchId()) restoreCodes.push(code);
-        }
+      const restoreCodes = [];
+      plan.restore(raw);
+      for (const [code, course] of Object.entries(enrollDict)) {
+        if (core.pending(course.status)) ledger.restore(course);
+        if (course.courseBatch === batchId()) restoreCodes.push(code);
       }
       attachSocket();
       const watch = setInterval(attachSocket, 500);
       window.addEventListener('pagehide', () => {
         clearInterval(watch);
+        cancelRechecks();
         runController?.abort();
         for (const controller of controllers) controller.abort();
         attachedSocket?.removeEventListener('message', onSocketMessage);
       }, { once: true });
       Components.reloadList();
+      Components.refreshAlternates();
+      scheduleRecheck(batchId());
       methods.updateUIState();
       const input = document.getElementById('input-box');
       input.value = core.parseCodes([settings.savedCourseCodes || '', ...restoreCodes].join(' ')).join(' ');
@@ -185,7 +245,11 @@
     },
     saveData() {
       normalizeSettings();
-      try { localStorage.setItem('july', JSON.stringify(core.serializable(enrollDict, settings))); }
+      try {
+        const payload = JSON.stringify(plan.save(settings));
+        localStorage.setItem('july', payload);
+        lastSavedPlan = payload;
+      }
       catch { tip({ type: 'warning', message: '本地设置未能保存，请勿在结果未明时刷新重试', duration: 3000 }); }
     },
     openTimetable() {
@@ -196,16 +260,9 @@
       }
       preview.opener = null;
       const batch = batchId();
-      const courses = Object.entries(enrollDict)
-        .filter(([, course]) => batch && course.courseBatch === batch)
-        .map(([code, c]) => ({
-          number: c.number || code, name: c.courseName || code, section: c.section,
-          teacher: c.teacherName, meetings: c.meetings, location: c.location,
-          campus: c.campus, credits: c.credits, hours: c.hours,
-        }));
       const current = grablessonsVue.lcParam?.currentBatch;
       const term = current?.schoolTermName || current?.termName || current?.name;
-      renderTimetable(preview.document, courses, term);
+      renderTimetable(preview.document, timetablePlan(preview, batch), term);
     },
     togglePanel() {
       const panel = document.getElementById('panel');
@@ -225,7 +282,8 @@
     },
     updateUIState() {
       const busy = isRunning || searching || shouldStop;
-      for (const node of document.querySelectorAll('#input-box, #enroll-button, button.delete-button, button.add-course-button')) {
+      if (busy) Components.closeAlternates();
+      for (const node of document.querySelectorAll('#input-box, #enroll-button, button.delete-button, button.add-course-button, button.seu-alt-toggle')) {
         node.disabled = busy;
         node.style.opacity = busy ? '0.5' : '1';
         node.style.cursor = busy ? 'not-allowed' : 'pointer';
@@ -246,6 +304,10 @@
       searching = true;
       methods.updateUIState();
       let remaining = core.parseCodes(value);
+      // A late success can settle a saved group during an asynchronous search.
+      // Its now-removed alternatives must never be recovered as new tasks.
+      const restored = new Map(remaining.filter(c => enrollDict[c]).map(c => [c, enrollDict[c]]));
+      const relevant = code => !restored.has(code) || restored.get(code) === enrollDict[code];
       try {
         remaining = methods.addEnrollDict(remaining.join(' '), null, null, !restoring);
         if (remaining.length && settings.mode.enableSearch) {
@@ -259,7 +321,7 @@
               const signature = JSON.stringify(courseList.map(c => [c.KCH, c.JXBID, c.tcList?.map(t => t.JXBID)]));
               if (seen.has(signature)) throw new Error('查询重复返回同一页，已停止翻页，请在官网查找剩余课程');
               seen.add(signature);
-              remaining = methods.addEnrollDict(remaining.join(' '), type, courseList, false);
+              remaining = methods.addEnrollDict(remaining.filter(relevant).join(' '), type, courseList, false);
               if ((page - 1) * settings.search.pageSize + courseList.length >= total) break;
               // The official client caches up to three pages per response.
               page += Math.max(1, Math.ceil(courseList.length / settings.search.pageSize));
@@ -269,6 +331,7 @@
         }
       } catch (error) { tip({ type: 'warning', message: error.message, duration: 4000 }); }
       finally {
+        remaining = remaining.filter(relevant);
         document.getElementById('input-box').value = remaining.join(' ');
         settings.savedCourseCodes = remaining.join(' ');
         searching = false;
@@ -294,30 +357,54 @@
           tip({ type: 'warning', message: `${code} 的教学班编号已变更，请先核对原课程`, duration: 4000 });
           continue;
         }
-        if (old && core.pending(old.status) && core.keyOf(old) === core.keyOf(found)) {
-          Object.assign(old, found, { status: old.status, message: old.message });
-        } else enrollDict[code] = found;
+        if (old && core.keyOf(old) === core.keyOf(found)) {
+          const pending = core.pending(old.status);
+          Object.assign(old, found, {
+            status: pending ? old.status : found.status, message: pending ? old.message : '',
+            projectName: found.projectName || old.projectName || '',
+          });
+        } else if (!plan.add(code, found)) {
+          if (showTip) tip({ type: 'warning', message: '该教学班已在列表中或其他批次有同码记录', duration: 2500 });
+          continue;
+        }
         if (showTip) tip({ type: 'success', message: `${found.courseName} 已添加到本地待选列表`, duration: 1500 });
       }
       methods.saveData();
       Components.reloadList();
+      Components.refreshAlternates();
       methods.updateUIState();
       return remaining;
     },
-    addSingleCourse(code) {
-      if (!isRunning && !searching) methods.addEnrollDict(code);
+    addSingleCourse(button) {
+      if (busyEditing()) return;
+      const info = cardCourse(button);
+      const code = button.dataset.seuCourseCode;
+      if (!info) {
+        tip({ type: 'warning', message: '教学班信息已变化，请刷新课程列表', duration: 2000 });
+        return;
+      }
+      if (enrollDict[code] || plan.hasClass(info)) {
+        if (enrollDict[code] && !enrollDict[code].secretVal) methods.addEnrollDict(code);
+        else tip({ type: 'info', message: '该教学班已是独立任务或备选班', duration: 1600 });
+        return;
+      }
+      if (plan.add(code, info)) {
+        savePlan();
+        tip({ type: 'success', message: `${info.courseName} 已添加到本地待选列表`, duration: 1500 });
+      }
     },
     getCurrentInterval(value) {
       return core.intervalMs(value.interval[value.mode.isAsync ? 'async' : 'sync'][value.mode.isGrouped ? 'group' : 'single'], value.mode.isGrouped);
     },
     async enroll() {
       if (runPromise || searching) return;
+      cancelRechecks();
       isRunning = true;
       shouldStop = false;
       runController = new AbortController();
       const signal = runController.signal;
       const originalBatch = batchId();
-      const getCourses = () => Object.values(enrollDict).filter(c => c.courseBatch === originalBatch);
+      const getCourses = () => plan.active(originalBatch).map(code => enrollDict[code]);
       methods.updateUIState();
       runPromise = (async () => {
         checkBatch(originalBatch);
@@ -330,31 +417,26 @@
         await reconcile(originalBatch, signal);
         if (signal.aborted) return;
 
-        // Older versions saved both stops and interrupted requests as unknown.
-        const uncertain = getCourses().filter(c => c.status === 'unknown');
-        let retryUnknown = false;
-        if (uncertain.length) {
-          retryUnknown = await core.untilStopped(confirmAction(
-            `${uncertain.map(c => c.courseName).join('、')} 的上次结果待核实，暂未出现在已选列表中，可能仍在排队。确认重新提交这些课程吗？取消将跳过这些课程。`
-          ), signal);
-          if (signal.aborted) return;
-          if (retryUnknown) await reconcile(originalBatch, signal);
-          if (signal.aborted) return;
-        }
+        // A manual pause can resume after reconciliation. An ambiguous outcome
+        // is only rechecked, never silently resubmitted.
+        scheduleRecheck(originalBatch);
         const retries = new Set();
         for (const course of getCourses()) {
           if (course.status === 'cancelled') course.status = 'ready';
-          if (course.status === 'paused' || (retryUnknown && course.status === 'unknown')) retries.add(course);
+          if (course.status === 'paused') retries.add(course);
         }
-        await core.run({
-          signal, mode: { ...settings.mode }, interval: methods.getCurrentInterval(settings),
-          getCourses, retries,
-          send: async (course, retry) => {
+        const mode = { ...settings.mode };
+        const interval = methods.getCurrentInterval(settings);
+        // In non-cyclic mode only tasks with a confirmed advance get another pass.
+        let followups;
+        const send = async (course, retry) => {
             if (signal.aborted) return;
             checkBatch(originalBatch);
+            const code = plan.active(originalBatch).find(key => enrollDict[key] === course);
+            const task = plan.taskFor(code);
+            if (!task || task.current !== code) return;
             // On reload the menu can arrive after init(). Only recover missing credentials.
             if (!course.secretVal && course.courseType === grablessonsVue.teachingClassType && availableTypes().includes(course.courseType)) {
-              const code = Object.keys(enrollDict).find(key => enrollDict[key] === course);
               const found = core.findCourse(code, grablessonsVue.courseList, course.courseType, originalBatch);
               if (found && core.keyOf(found) === core.keyOf(course)) {
                 course.secretVal = found.secretVal;
@@ -374,13 +456,33 @@
                 return post('/elective/clazz/add', data, { batch: originalBatch });
               },
               confirm: message => confirmAction(`${message}，确认选择这门课程吗？`),
-              verify: async target => (await selectedClasses(originalBatch)).has(String(target.classID)),
+              verify: async () => {
+                const ids = await selectedClasses(originalBatch);
+                return !signal.aborted && plan.tasks.includes(task) && plan.selectedCourse(task, ids);
+              },
             });
-          },
-        });
-        if (signal.aborted) return;
-        const unresolved = getCourses().filter(c => c.status === 'unknown');
-        if (unresolved.length) tip({ type: 'warning', message: `${unresolved.length} 门课程结果待核实，已保留并暂停重复提交`, duration: 5000 });
+            if (signal.aborted || batchId() !== originalBatch || !plan.tasks.includes(task)) return;
+            const result = ledger.records.get(core.keyOf(course));
+            if (plan.advance(task, result, mode.isCyclic)) {
+              const next = enrollDict[task.current];
+              followups.add(next);
+              methods.saveData();
+              Components.reloadList();
+              methods.updateUIState();
+              tip({ type: 'info', message: `${shortClass(course)} 满员，下一次尝试 ${shortClass(next)}`, duration: 2500 });
+            } else if (result?.confirmedFull && task.codes.length > 1 && !mode.isCyclic) {
+              tip({ type: 'info', message: '当前班满员，本组已尝试完毕', duration: 2500 });
+            }
+        };
+        let pass;
+        do {
+          followups = new Set();
+          await core.run({
+            signal, mode, interval, send, retries,
+            getCourses: () => getCourses().filter(course => !pass || pass.has(course)),
+          });
+          pass = followups;
+        } while (!signal.aborted && !mode.isCyclic && pass.size);
       })();
       try { await runPromise; }
       catch (error) {
@@ -389,11 +491,13 @@
       finally {
         runController.abort();
         isRunning = false; shouldStop = false; runPromise = null;
+        Components.refreshAlternates();
         methods.saveData(); Components.reloadList(); methods.updateUIState();
       }
     },
     async stopEnrolling() {
       shouldStop = true;
+      cancelRechecks();
       runController?.abort(core.manualStop);
       for (const controller of controllers) controller.abort();
       methods.updateUIState();
@@ -407,7 +511,17 @@
       if (core.codeOf(result.code) !== '200' || !Array.isArray(result.data?.rows) || !Number.isFinite(Number(result.data.total))) throw new Error(result.msg || '课程查询响应结构变化');
       return { courseList: result.data.rows, total: Number(result.data.total) };
     },
-    displayCourse(course) { return `${course.courseName}${labels[course.status] ? ` [${labels[course.status]}]` : ''}`; },
+    displayCourse(course, key) {
+      const count = key ? (plan.taskFor(key)?.codes.length || 1) - 1 : 0;
+      const full = course.status === 'failed' && ledger.records.get(core.keyOf(course))?.confirmedFull;
+      const status = full ? ' [满员]' : labels[course.status] ? ` [${labels[course.status]}]` : '';
+      const distinguish = !key || count || course.courseType === 'TYKC' || Object.values(enrollDict).some(other =>
+        other !== course && other.courseBatch === course.courseBatch && other.courseNo === course.courseNo);
+      const sequence = distinguish && course.sequence ? ` [${course.sequence}]` : '';
+      const project = course.projectName ? ` ${course.projectName}` : '';
+      const number = core.electiveGroup(course) && (count || !key) ? ` ${course.courseNo}` : '';
+      return `${course.courseName}${number}${status}${sequence}${project}${count ? ' +' + count : ''}`;
+    },
   };
 
   // Keep original page handlers intact. Add one helper button per teaching-class card.
@@ -439,7 +553,9 @@
           if (!title.includes(course.KCH)) continue;
           for (const teacher of course.tcList || [course]) {
             const sequence = String(teacher.KXH || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            if (sequence && new RegExp(`\\[\\s*${sequence}\\s*${optionalProject}\\]`).test(text)) matches.push(`${course.KCH}${teacher.KXH}`);
+            if (sequence && new RegExp(`\\[\\s*${sequence}\\s*${optionalProject}\\]`).test(text)) {
+              matches.push({ code: `${course.KCH}${teacher.KXH}`, id: core.codeOf(teacher.JXBID) });
+            }
           }
         }
         if (matches.length !== 1) continue;
@@ -449,17 +565,23 @@
           button.type = 'button';
           button.className = 'el-button el-button--primary el-button--mini is-round add-course-button';
           button.textContent = '添加';
-          button.addEventListener('click', event => { event.stopPropagation(); methods.addSingleCourse(button.dataset.seuCourseCode); });
+          button.addEventListener('click', event => { event.stopPropagation(); methods.addSingleCourse(button); });
           parent.appendChild(button);
         }
-        button.dataset.seuCourseCode = matches[0];
-        button.disabled = isRunning || searching;
+        if (button.dataset.seuClassId !== matches[0].id) Components.closeAlternates();
+        button.dataset.seuCourseCode = matches[0].code;
+        button.dataset.seuClassId = matches[0].id;
+        button.dataset.seuProject = heading?.textContent.match(/\[\s*\d+\s*-([^\]]+)\]/)?.[1].trim() || '';
+        if (button.disabled !== busyEditing()) button.disabled = busyEditing();
+        updateArrow(button);
         retained.add(button);
       }
       for (const button of host.querySelectorAll('button.add-course-button')) if (!retained.has(button)) button.remove();
+      for (const arrow of host.querySelectorAll('.seu-alt-toggle')) if (!retained.has(arrow.previousElementSibling)) arrow.remove();
+      if (openMenu && !openMenu.trigger.isConnected) Components.closeAlternates();
     };
     const observer = new MutationObserver(changes => {
-      if (scheduled || changes.every(change => change.target.classList?.contains('add-course-button'))) return;
+      if (scheduled || changes.every(change => change.target.matches?.('.add-course-button,.seu-alt-toggle'))) return;
       scheduled = true;
       setTimeout(scan, 100);
     });

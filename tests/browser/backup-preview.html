@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
+<title>备选教学班与模拟课表 · 离线验收 {{version}}</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f6fb;color:#152e4c;font:14px/1.55 "Microsoft YaHei",system-ui,sans-serif}
+button,input,select{font:inherit}button,select{cursor:pointer}button:disabled{cursor:default;opacity:.48}
+button{padding:6px 12px;border:1px solid #c8d6e8;color:#1c4268;background:white;border-radius:7px}
+button:enabled:hover{border-color:#2878c9;background:#f1f7ff}
+button.is-round{border-radius:32px}
+button.el-button--primary,button.el-button--primary:enabled:hover{background:#237ade;color:#fff;border-color:#237ade}
+button.el-button--primary:enabled:hover{background:#1163ba}
+button.el-button--danger{background:#bb4136;color:white;border-color:#bb4136}
+button.el-button--small{font-size:14px;padding:8px 16px}
+button.el-button--mini{font-size:13px;padding:5px 14px}
+.el-input__inner{padding:4px 10px;border:1px solid #cfdaea;border-radius:6px}
+#seu-helper-root h1{font-size:23px} #seu-helper-root table{border-collapse:collapse;font-size:13px}
+#seu-helper-root td,#seu-helper-root th{padding:3px 2px;border:1px solid #c2d2e4}
+#seu-list-wrap td button{padding:3px 5px;font-size:12px} #seu-panel{background:#263f60!important}
+#seu-panel hr{border:0;border-top:1px solid #ffffff26}
+main{max-width:1120px;margin:0 auto;padding:28px 408px 38px 24px;box-sizing:content-box}
+header, .top, .line, .course-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{margin-bottom:18px}header h1{font-size:26px;letter-spacing:.02em;margin:4px 0 0}
+.kicker{font-size:12px;letter-spacing:.09em;font-weight:700;color:#2762a7}
+.offline{background:#dff4ec;color:#096447;border:1px solid #b8e7d6;padding:5px 11px;border-radius:22px;font-size:12px;font-weight:600}
+main p{margin:6px 0;color:#536882}main strong{font-weight:650}
+.instructions{border-left:3px solid #3180d2;background:#e6f0fe;padding:9px 14px;border-radius:0 8px 8px 0;margin:0 0 18px;line-height:1.75}
+.box{background:white;border:1px solid #d8e3ef;border-radius:14px;padding:16px 18px;margin:14px 0;box-shadow:0 3px 14px #21426804}
+main h2{font-size:16px;margin:0} .course-heading{border-bottom:1px solid #e5ebf3;padding-bottom:11px}
+main .small{color:#586f88;font-size:12.5px}
+.courses{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-top:14px}
+.courses.pair{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media(max-width:900px){.courses.pair{grid-template-columns:1fr}}
+@media(min-width:851px){#seu-helper-toggle{top:auto!important;bottom:18px;left:12px!important}}
+.jxb-card{border:1px solid #dce5ef;border-radius:10px;padding:14px 12px;min-width:0}
+.jxb-card .one-row{font-size:15px;font-weight:650;margin-bottom:5px}
+.jxb-card p{font-size:13px;margin:5px 0 11px}
+.el-row{display:flex;align-items:center;flex-wrap:wrap;gap:0}
+.el-row .add-course-button{margin-left:6px}
+button#preset{font-weight:550;background:#eef5fe;color:#1660ab;border-color:#cee5fc}
+.box .top{margin-bottom:7px}.line{margin:10px 0;justify-content:flex-start;gap:7px}
+#result{font-weight:600;color:#095fa7;background:#eaf4ff;border-radius:7px;padding:9px 12px;margin:12px 0}
+#notice{color:#316289;min-height:22px;font-size:13px}
+#events{list-style:none;margin:9px 0 0;padding:0;overflow:auto;max-height:180px}
+#events li{display:flex;align-items:baseline;gap:14px;line-height:1.7;padding:5px 0;border-top:1px solid #eff3f8;word-break:break-word}
+#events time{color:#58718e;font:12px Consolas,monospace}
+#events li:first-child{color:#1166b0;font-weight:600}
+#activeRequest,#example{max-width:100%;border:1px solid #c8d6e8;background:white;color:#284768;padding:5px;border-radius:6px}
+.example-label{display:inline-flex;align-items:center;gap:8px;font-weight:600}
+.example-label select{font-weight:400}
+.course-id{color:#1a609c;font:600 13px/1.6 Consolas,monospace;letter-spacing:.02em}
+@media(max-width:1120px){main{padding-right:370px;padding-left:16px}.courses{grid-template-columns:1fr;gap:8px}.jxb-card{padding:9px 10px}.card-item{display:grid;grid-template-columns:1fr auto;align-items:center;column-gap:8px}.card-item p{grid-area:2/1;margin:0}.card-item .el-row{grid-area:1/2/3/3}.jxb-card .one-row{margin-bottom:0}}
+@media(max-width:850px){main{padding:16px}.box{padding:13px}header h1{font-size:22px}.card-item{display:block}.card-item p{margin:4px 0 8px}#seu-helper-toggle{top:auto!important;bottom:12px;left:12px!important}}
+@media(min-width:720px) and (max-width:850px){main{padding-right:355px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="kicker">东大选课助手　/　{{version}}</div><h1>备选教学班与模拟课表</h1></div>
+<label class="example-label">演示场景
+<select id="example">
+<option value="TYKC">体育课 · 同课不同班</option>
+<option value="PAIR">模拟课表 · 两组备选</option>
+<option value="CX">通选课 · B00CX</option>
+<option value="RW">通选课 · B00RW</option>
+<option value="ZR">通选课 · B00ZR</option>
+<option value="XL">通选课 · B00XL</option>
+<option value="MY">通选课 · B00MY</option>
+</select></label>
+<span class="offline">●　离线模拟 · 不连接学校</span></header>
+<div class="instructions">
+<strong>先点 01 班「添加」</strong>，再用 02、03 班「添加」右侧的 ▾ 选定 01 班。到助手里点「一键抢课」，然后在下方选择回执。直接点「添加」可对比独立任务。
+</div>
+<div id="xsxkapp">
+<div class="box el-collapse-item">
+<div class="course-heading el-collapse-item__header"><h2>体育示例　<span class="small">B18M0040 · 3 个教学班</span></h2><button type="button" id="preset">一键预填 01 → 02 → 03</button></div>
+<div class="courses"></div>
+<p class="small" id="timetableHelp">点「一键预填」后打开助手标题旁的「模拟课表」，可试排备选。要查看冲突，重置后分别点前两门课的「添加」，对比第 1 周与第 3 周。</p>
+</div>
+</div>
+<section class="box">
+<div class="top"><h2>模拟服务器回执</h2><button type="button" id="reset">重置演示</button></div>
+<p class="small">请在 15 秒内选择回应。仅当前提交直接返回 HTTP 200、数字业务码 500、data 为 null 且提示明确满员时递补。入队后约 20 秒未收到结果会自动核实。</p>
+<div id="result" role="status">等待开始</div>
+<select id="activeRequest" aria-label="待处理的模拟请求"></select>
+<div class="line">
+  <button id="full" class="el-button--primary" data-reply="full">明确满员 · 业务码 500</button>
+  <button data-reply="success">选课成功</button>
+  <button data-reply="conflict">时间冲突</button>
+  <button data-reply="missing">普通失败 · 业务码 500</button>
+  <button data-reply="mixed">满员或冲突</button>
+  <button data-reply="stringCode">字符串 “500”</button>
+  <button data-reply="number">data 非空 · SFYM 为 1</button>
+  <button data-reply="stale">其他班的推送</button>
+  <button data-reply="queue">仅入队</button>
+  <button data-reply="wsFull">推送提示满员</button>
+  <button data-reply="selected">仅更新已选列表</button>
+</div>
+<div id="notice" aria-live="polite"></div>
+</section>
+<section class="box">
+<div class="top"><h2>操作记录</h2><span id="counts" class="small"></span></div>
+<ol id="events" aria-label="操作记录"></ol>
+</section>
+<p class="small">本页运行同一份 {{version}} 脚本，模拟两份记录中的响应结构。满员短句为示例，R 编号仅用于本页区分请求。重置只清除本场景数据。</p>
+</main>
+<!-- BUNDLE -->
+</body>
+</html>

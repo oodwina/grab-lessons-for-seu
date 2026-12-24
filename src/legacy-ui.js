@@ -214,11 +214,23 @@
     self.reloadList = () => {
       let list_wrap = document.querySelector("#seu-panel #seu-list-wrap");
       list_wrap.innerHTML = "";
-      const keys = Object.keys(enrollDict).filter(key => enrollDict[key].courseBatch === batchId());
+      const keys = plan.active(batchId());
+      const warning = currentTimetableWarning(keys, enrollDict);
+      if (warning) {
+        list_wrap.appendChild(self.createNode({
+          tagName: "div", text: warning,
+          obj: { class: "seu-time-warning", role: "status", "aria-atomic": "true" },
+        }));
+      }
       if (!keys.length) {
         list_wrap.innerHTML =
           "<h3 style='text-align: center;color:lightblue;margin-top: 50%'>还未选择课程</h3>";
       } else {
+        if (keys.some(key => plan.taskFor(key).codes.length > 1)) {
+          list_wrap.appendChild(self.createNode({
+            tagName: "div", text: backupNotice, obj: { class: "seu-alt-status" },
+          }));
+        }
         list_wrap.appendChild(
           self.createNode({
             tagName: "table",
@@ -246,6 +258,7 @@
               `,
               }),
               ...keys.map((key) => {
+                  const previousConflict = serverConflicts.get(enrollDict[key]);
                   return self.createNode({
                     tagName: "tr",
                     obj: {
@@ -257,7 +270,11 @@
                         obj: {
                           style: `text-align: center`,
                         },
-                        text: methods.displayCourse(enrollDict[key]),
+                        text: methods.displayCourse(enrollDict[key], key),
+                        children: previousConflict ? [self.createNode({
+                          tagName: "div", text: "上次回执 · " + previousConflict,
+                          obj: { class: "seu-server-conflict" },
+                        })] : [],
                       }),
                       self.createNode({
                         tagName: "td",
@@ -291,11 +308,11 @@
                             ev: {
                               click: () => {
                                 const course = enrollDict[key];
+                                if (!course || isRunning || searching || shouldStop) return;
                                 if (core.pending(course.status)) {
-                                  if (!window.confirm('本课程的服务器处理结果尚未确认。删除只移除本地记录，不会取消服务器队列；重新添加后可能再次提交。请先核实官网结果，确认仍要删除本地记录吗？')) return;
-                                  ledger.records.delete(core.keyOf(course));
+                                  if (!window.confirm('本课程的服务器处理结果尚未确认。删除只移除本地任务和备选，不会取消服务器队列。确认仍要删除本地记录吗？')) return;
                                 }
-                                delete enrollDict[key];
+                                removeTask(plan.taskFor(key));
                                 methods.saveData();
                                 tip({
                                   type: "success",
@@ -303,6 +320,7 @@
                                   duration: 1000,
                                 });
                                 self.reloadList();
+                                self.refreshAlternates();
                               },
                             },
                           }),
@@ -323,15 +341,7 @@
                             },
                             ev: {
                               click: () => {
-                                document.getElementById("seu-mask").style.display =
-                                  "block";
-                                self.createPopUp(
-                                  "详细信息",
-                                  self.showCourseDetails(enrollDict[key]),
-                                  null,
-                                  40,
-                                  50
-                                );
+                                self.openAlternates(key);
                               },
                             },
                           }),

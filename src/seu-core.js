@@ -1,5 +1,5 @@
 // Pure protocol/state logic. The userscript build embeds this factory unchanged.
-function createSeuCore() {
+function createSeuCore(matchCapacityReply) {
   const codeOf = value => String(value ?? '');
   const terminal = state => ['success', 'failed', 'cancelled'].includes(state);
   const keyOf = course => `${course.courseBatch}:${course.classID}`;
@@ -40,10 +40,11 @@ function createSeuCore() {
         if (!teacher.JXBID || !teacher.secretVal) return null;
         return {
           courseBatch: String(batch), classID: String(teacher.JXBID), courseType: type,
+          courseNo: codeOf(course.KCH ?? teacher.KCH).trim().toUpperCase(), sequence: codeOf(teacher.KXH).trim(),
+          projectName: codeOf(teacher.TYXMMC ?? course.TYXMMC).trim(),
           secretVal: teacher.secretVal, courseName: course.KCM || teacher.KCM || code,
           teacherName: teacher.SKJS || '', department: teacher.KKDW || course.KKDW || '',
           location: teacher.YPSJDD || teacher.teachingPlace || '',
-          number: codeOf(course.KCH ?? teacher.KCH), section: codeOf(teacher.KXH),
           meetings: meetings(teacher.SKSJ), campus: codeOf(teacher.XQ ?? course.XQ),
           credits: codeOf(teacher.XF ?? course.XF), hours: codeOf(teacher.XS ?? course.XS),
           selectedCount: teacher.YXRS ?? teacher.numberOfSelected ?? '',
@@ -70,13 +71,33 @@ function createSeuCore() {
 
   function containsClass(rows, classID) { return selectedIds(rows).has(String(classID)); }
 
+  // Only the KCH of a 通选课 can widen the usual same-course rule. KXH,
+  // display labels and the currently open menu are not classification data.
+  function electiveGroup(course) {
+    if (course?.courseType !== 'XGKC' || typeof course.courseNo !== 'string') return '';
+    return /^B00(CX|RW|ZR|XL|MY)[A-Z0-9]+$/.exec(course.courseNo)?.[1] || '';
+  }
+
+  // Only the transport wrapper of the original add operation can attach this
+  // metadata. Never trust an httpStatus, class or batch asserted by JSON itself.
+  const submitMeta = new WeakMap();
+  function addReply(body, status, batch, classID) {
+    if (body && typeof body === 'object') submitMeta.set(body, { status, batch, classID });
+    return body;
+  }
+  // A record can be consumed only until the next attempt for this course.
+  const latest = new WeakMap();
   class Ledger {
-    constructor(onChange = () => {}) { this.records = new Map(); this.onChange = onChange; }
+    constructor(onChange = () => {}) {
+      this.records = new Map();
+      this.onChange = onChange;
+    }
     start(course, retry = false) {
       const key = keyOf(course);
       const old = this.records.get(key);
       if (old && pending(old.state) && !(retry && resumable(old.state))) return null;
       const record = { course, state: 'submitting', message: '正在提交', listeners: new Set() };
+      latest.set(course, record);
       this.records.set(key, record);
       this.change(record, 'submitting', record.message);
       return record;
@@ -84,6 +105,7 @@ function createSeuCore() {
     restore(course) {
       const state = course.status === 'paused' ? 'paused' : 'unknown';
       const record = { course, state, message: course.message || '', listeners: new Set() };
+      latest.set(course, record);
       this.records.set(keyOf(course), record);
       return record;
     }
@@ -95,13 +117,21 @@ function createSeuCore() {
       this.onChange(record);
       for (const fn of record.listeners) fn();
     }
+    acknowledge(record, response) {
+      const id = response?.data?.requestId;
+      if (typeof id === 'string' && id.trim()) record.requestId = id;
+      this.change(record, 'queued', '已入队，等待最终结果');
+    }
     receive(packet, batch) {
       if (!packet || packet.code == null || packet.data === 'heart' || codeOf(packet.data?.operationType) !== '1') return false;
       const data = packet.data;
       if (data.batchId != null && String(data.batchId) !== String(batch)) return false;
       const record = this.records.get(`${batch}:${data.clazzId}`);
       if (!record || !pending(record.state)) return false;
-      this.change(record, codeOf(packet.code) === '200' ? 'success' : 'failed', packet.msg || '服务器返回选课处理结果');
+      if (record.requestId && data.requestId != null && data.requestId !== record.requestId) return false;
+      const success = codeOf(packet.code) === '200';
+      // An asynchronous notification never authorizes advancing the task.
+      this.change(record, success ? 'success' : 'failed', packet.msg || '服务器返回选课处理结果');
       return true;
     }
     wait(record, timeoutMs, signal) {
@@ -148,13 +178,26 @@ function createSeuCore() {
       }
       if (terminal(record.state)) return record.state;
       if (codeOf(response?.code) !== '200') {
+        const meta = submitMeta.get(response);
+        submitMeta.delete(response);
+        if (signal?.aborted) {
+          unresolved();
+          return record.state;
+        }
+        if (meta && meta.batch === course.courseBatch && meta.classID === course.classID &&
+            record.state === 'submitting' && ledger.records.get(keyOf(course)) === record) {
+          record.confirmedFull = !!matchCapacityReply(meta.status, response);
+        }
         ledger.change(record, 'failed', response?.msg || '服务器拒绝提交');
         return record.state;
       }
-      ledger.change(record, 'queued', '已入队，等待最终结果');
+      ledger.acknowledge(record, response);
       await ledger.wait(record, timeoutMs, signal);
       if (terminal(record.state)) return record.state;
-      if (!signal?.aborted && await verify(course)) {
+      const verified = !signal?.aborted && await verify(course);
+      if (terminal(record.state)) return record.state;
+      if (verified) {
+        record.verifiedCourse = verified === true ? course : verified;
         ledger.change(record, 'success', '已在官方已选课程记录中确认');
         return record.state;
       }
@@ -231,6 +274,137 @@ function createSeuCore() {
     if (failed) throw failure;
   }
 
+  // A task owns a fixed queue slot. Only its current class enters run().
+  // Retain only current classes in the v3.5.x dictionary so an older script
+  // cannot accidentally send all the alternatives as independent tasks.
+  class CoursePlan {
+    constructor(dict) {
+      this.dict = dict;
+      this.tasks = [];
+    }
+    taskFor(code) { return this.tasks.find(task => task.codes.includes(code)); }
+    active(batch) { return this.tasks.map(task => task.current).filter(code => this.dict[code]?.courseBatch === batch); }
+    compatible(a, b) {
+      if (!a?.courseNo || !b?.courseNo || !a.sequence || !b.sequence || !a.courseBatch ||
+          a.courseBatch !== b.courseBatch || !a.classID || !b.classID || keyOf(a) === keyOf(b)) return false;
+      if (a.courseNo === b.courseNo) return true;
+      const group = electiveGroup(a);
+      return !!group && group === electiveGroup(b);
+    }
+    // Same KCH can appear in multiple menus. A single XGKC class must not
+    // bridge a regular course to an unrelated KCH, even after reordering.
+    canJoin(codes, item) {
+      return codes.length > 0 && codes.every(code => this.compatible(this.dict[code], item));
+    }
+    hasClass(item) { return Object.values(this.dict).some(other => keyOf(other) === keyOf(item)); }
+    add(code, item, target = null) {
+      if (!item || !item.classID || Object.hasOwn(this.dict, code) || this.hasClass(item)) return false;
+      if (target) {
+        if (!this.tasks.includes(target) || !this.canJoin(target.codes, item) ||
+            pending(this.dict[target.current].status) || pending(item.status)) return false;
+        target.codes.push(code);
+      } else this.tasks.push({ current: code, codes: [code] });
+      this.dict[code] = item;
+      return true;
+    }
+    selectedCourse(task, ids) {
+      const code = task.codes.find(key => ids.has(String(this.dict[key].classID)));
+      return code ? this.dict[code] : undefined;
+    }
+    remove(task) {
+      if (!this.tasks.includes(task)) return;
+      for (const code of task.codes) delete this.dict[code];
+      this.tasks.splice(this.tasks.indexOf(task), 1);
+    }
+    // An editor draft has no effect until saved. Validate it as one transaction.
+    edit(task, codes, detached) {
+      if (!this.tasks.includes(task) || !codes.length || pending(this.dict[task.current].status)) return false;
+      const original = task.codes;
+      const seen = new Set();
+      for (const code of [...codes, ...detached]) {
+        const item = this.dict[code];
+        if (!item || pending(item.status) || seen.has(code)) return false;
+        if (!original.includes(code) && (this.taskFor(code)?.codes.length !== 1 ||
+            !this.compatible(this.dict[task.current], item))) return false;
+        if (seen.size && seen.size < codes.length && !this.canJoin([...seen], item)) return false;
+        seen.add(code);
+      }
+      this.tasks = this.tasks.filter(t => t === task || !codes.includes(t.current));
+      for (const code of original) {
+        if (!seen.has(code)) delete this.dict[code];
+        else if (detached.includes(code)) this.tasks.push({ current: code, codes: [code] });
+      }
+      if (original[0] !== codes[0] || !codes.includes(task.current)) task.current = codes[0];
+      task.codes = [...codes];
+      return true;
+    }
+    advance(task, record, cyclic) {
+      if (!task || task.codes.length < 2 || !this.tasks.includes(task) || !record ||
+          record.state !== 'failed' || record.confirmedFull !== true || latest.get(record.course) !== record ||
+          this.dict[task.current] !== record.course || record.course.status !== 'failed') return false;
+      const next = task.codes.indexOf(task.current) + 1;
+      if (!next || (!cyclic && next === task.codes.length)) return false;
+      const code = task.codes[next % task.codes.length];
+      const item = this.dict[code];
+      if (!this.compatible(record.course, item) || pending(item.status)) return false;
+      task.current = code;
+      item.status = 'ready';
+      item.message = '';
+      record.confirmedFull = false;
+      return true;
+    }
+    save(settings) {
+      const state = serializable(this.dict, settings);
+      state.alternates = {};
+      state.tasks = this.tasks.map(({ current, codes }) => {
+        for (const code of codes) {
+          if (code === current) continue;
+          state.alternates[code] = state.enrollDict[code];
+          delete state.enrollDict[code];
+        }
+        return { current, codes: [...codes] };
+      });
+      state.settings.savedCourseCodes = parseCodes(state.settings.savedCourseCodes).filter(c => !this.dict[c]).join(' ');
+      return state;
+    }
+    restore(state) {
+      const read = (table, code) => {
+        if (typeof code !== 'string' || !/^[A-Z0-9]+$/.test(code) || !table || !Object.hasOwn(table, code)) return null;
+        const raw = table[code];
+        if (!raw?.classID || !raw.courseBatch) return null;
+        const { secretVal, token, ...item } = raw;
+        item.courseBatch = String(item.courseBatch);
+        item.status = savedState(item.status);
+        item.message = item.status === 'paused' ? '已暂停' : item.status === 'unknown' ?
+          '上次提交结果待核实' : '需要重新获取当前会话课程信息';
+        return item;
+      };
+      const primary = state?.enrollDict;
+      if (!primary || typeof primary !== 'object') return;
+      for (const saved of Array.isArray(state.tasks) ? state.tasks : []) {
+        if (!Array.isArray(saved?.codes)) continue;
+        const current = saved.current;
+        const item = read(primary, current);
+        if (!this.add(current, item)) continue;
+        const task = this.taskFor(current);
+        const codes = [];
+        for (const code of new Set(saved.codes)) {
+          if (code === current) { codes.push(code); continue; }
+          if (Object.hasOwn(primary, code)) continue;
+          const alt = read(state.alternates, code);
+          if (!this.compatible(item, alt) || (codes.length && !this.canJoin(codes, alt)) ||
+              pending(alt.status) || this.hasClass(alt) || Object.hasOwn(this.dict, code) ||
+              code !== alt.courseNo + alt.sequence || current !== item.courseNo + item.sequence) continue;
+          this.dict[code] = alt;
+          codes.push(code);
+        }
+        if (!codes.includes(current)) codes.unshift(current);
+        task.codes = codes;
+      }
+      for (const code of Object.keys(primary)) this.add(code, read(primary, code));
+    }
+  }
+
   function serializable(enrollDict, settings) {
     const cleanSettings = JSON.parse(JSON.stringify(settings));
     delete cleanSettings.token;
@@ -243,9 +417,9 @@ function createSeuCore() {
       clean.message = ''; // Do not persist server messages.
       cleanCourses[key] = clean;
     }
-    return { version: 350, enrollDict: cleanCourses, settings: cleanSettings };
+    return { version: 360, enrollDict: cleanCourses, settings: cleanSettings };
   }
 
-  return { codeOf, manualStop, pending, savedState, keyOf, groupSize, intervalMs, parseCodes, findCourse, selectedIds, containsClass, Ledger, attempt, delay, untilStopped, run, serializable };
+  return { codeOf, manualStop, pending, savedState, keyOf, groupSize, intervalMs, parseCodes, findCourse, selectedIds, containsClass, electiveGroup, addReply, Ledger, CoursePlan, attempt, delay, untilStopped, run, serializable };
 }
-if (typeof module !== 'undefined' && module.exports) module.exports = createSeuCore();
+if (typeof module !== 'undefined' && module.exports) module.exports = createSeuCore(require('./capacity.js'));

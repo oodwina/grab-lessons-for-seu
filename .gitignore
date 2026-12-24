@@ -1,5 +1,6 @@
 # 登录后的原始抓包仅供本地分析。
 *.har
+SEU-receipts-*.json
 evidence/private/
 evidence/
 node_modules/
