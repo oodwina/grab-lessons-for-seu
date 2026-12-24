@@ -23,6 +23,15 @@ function createSeuCore() {
     return [...new Set(String(value || '').toUpperCase().split(/[\s,，;；]+/).filter(Boolean))];
   }
 
+  // Keep only display fields. The original teaching-class objects can contain credentials.
+  function meetings(rows) {
+    if (!Array.isArray(rows)) return [];
+    return rows.map(row => ({
+      day: codeOf(row?.SKXQ), start: codeOf(row?.KSJC), end: codeOf(row?.JSJC),
+      mask: codeOf(row?.SKZC), weeks: codeOf(row?.SKZCMC), room: codeOf(row?.SKDD),
+    }));
+  }
+
   function findCourse(code, rows, type, batch) {
     for (const course of rows || []) {
       const classes = Array.isArray(course.tcList) ? course.tcList : [course];
@@ -33,7 +42,11 @@ function createSeuCore() {
           courseBatch: String(batch), classID: String(teacher.JXBID), courseType: type,
           secretVal: teacher.secretVal, courseName: course.KCM || teacher.KCM || code,
           teacherName: teacher.SKJS || '', department: teacher.KKDW || course.KKDW || '',
-          location: teacher.YPSJDD || '', selectedCount: teacher.YXRS ?? teacher.numberOfSelected ?? '',
+          location: teacher.YPSJDD || teacher.teachingPlace || '',
+          number: codeOf(course.KCH ?? teacher.KCH), section: codeOf(teacher.KXH),
+          meetings: meetings(teacher.SKSJ), campus: codeOf(teacher.XQ ?? course.XQ),
+          credits: codeOf(teacher.XF ?? course.XF), hours: codeOf(teacher.XS ?? course.XS),
+          selectedCount: teacher.YXRS ?? teacher.numberOfSelected ?? '',
           totalCapacity: teacher.KRL ?? teacher.classCapacity ?? '',
           courseNature: teacher.KCXZ || course.KCXZ || '', courseCategory: teacher.KCLB || course.KCLB || '',
           hasTest: codeOf(teacher.hasTest) === '1', hasBook: codeOf(teacher.hasBook) === '1',

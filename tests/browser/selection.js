@@ -2,8 +2,12 @@
 'use strict';
 const byId = id => document.getElementById(id);
 const socket = Object.assign(new EventTarget(), { readyState: 1 });
-const teachers = ['19', '20', '21'].map(KXH => ({
+const teachers = ['19', '20', '21'].map((KXH, i) => ({
   KXH, JXBID: 'demo-' + KXH, SKJS: '教师' + KXH, secretVal: 'demo',
+  SKSJ: i === 2 ? [] : [{
+    SKXQ: '2', KSJC: 1 + i, JSJC: 2 + i, SKDD: '教室' + KXH,
+    SKZC: i ? '001111' : '1111', SKZCMC: i ? '3-6周' : '1-4周',
+  }],
 }));
 const courses = [{ KCH: 'B15M0140', KCM: '测试课程', tcList: teachers }];
 const selected = new Set();

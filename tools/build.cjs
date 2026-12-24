@@ -5,6 +5,7 @@ const { version: release, author } = require(path.join(root, 'package.json'));
 const read = name => fs.readFileSync(path.join(root, name), 'utf8').replace(/\r\n/g, '\n');
 // Retained UI is checked in directly; the original 3.4.1 file is no longer required.
 const ui = read('src/legacy-ui.js');
+const timetable = read('src/timetable.js');
 
 const core = read('src/seu-core.js').split("if (typeof module !== 'undefined'")[0];
 const runtime = read('src/compat-runtime.js');
@@ -46,6 +47,7 @@ let output = `// ==UserScript==
   const app = document.createElement('div');
   app.id = 'seu-helper-root';
   document.body.appendChild(app);
+${timetable}
 ${ui}
 ${runtime}
 })();

@@ -89,11 +89,25 @@
           children: [
             self.createNode({ tagName: "hr", obj: { style: "grid-column: 1 / -1; width: 100%" } }),
             self.createNode({
-              tagName: "h1",
-              text: "东大抢课脚本",
+              tagName: "div",
               obj: {
-                style: "grid-column: 1 / -1; color: #c7e6e6; text-align: center; margin: 10px 0",
+                style: "grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; margin: 10px",
               },
+              children: [
+                self.createNode({
+                  tagName: "h1", text: "东大抢课脚本",
+                  obj: { style: "color: #c7e6e6; margin: 0" },
+                }),
+                self.createNode({
+                  tagName: "button", text: "模拟课表",
+                  obj: {
+                    type: "button", id: "seu-timetable-button",
+                    class: "el-button el-button--small is-round",
+                    title: "在新标签页预览当前轮次待选课程",
+                  },
+                  ev: { click: methods.openTimetable },
+                }),
+              ],
             }),
             self.createNode({ tagName: "hr", obj: { style: "grid-column: 1 / -1; width: 100%" } }),
             self.createNode({
