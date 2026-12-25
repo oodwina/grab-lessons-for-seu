@@ -214,7 +214,7 @@ test('持久化不含 token、secretVal、服务端消息，重载保留未知�
   assert.equal(ledger.start(result.enrollDict.CODE), null);
 });
 
-for (const size of [2, 5]) test(`异步分组按配置每组 ${size} 门发送，慢响应不重复提交，循环次数有效`, async () => {
+for (const size of [2, 5]) test(`异步分组每组 ${size} 门，慢响应不重复提交，忽略旧轮数直到成功`, async () => {
   const courses = Array.from({ length: 7 }, (_, i) => ({ ...sample(), classID: `class-${i}` }));
   const active = new Set();
   const calls = new Map();
@@ -228,10 +228,11 @@ for (const size of [2, 5]) test(`异步分组按配置每组 ${size} 门发送�
       calls.set(course.classID, (calls.get(course.classID) || 0) + 1);
       await new Promise(resolve => setTimeout(resolve, 2));
       active.delete(course.classID);
+      if (calls.get(course.classID) === 4) course.status = 'success';
     },
   });
   assert.equal(high, size);
-  assert.deepEqual([...calls.values()], Array(7).fill(2));
+  assert.deepEqual([...calls.values()], Array(7).fill(4));
 });
 
 test('单个同步和异步调度均接受 1 毫秒，分组保持原有最小间隔', async () => {

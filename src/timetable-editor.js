@@ -78,7 +78,7 @@ function createTimetableEditor(doc, toolbar, api, updateSchedule) {
     const shown = row.trial || row.current;
     return !row.locked && (shown !== row.codes[0] || shown !== row.current);
   };
-  const label = c => [c.name, c.section && c.section + ' 班', c.teacher].filter(Boolean).join(' · ');
+  const label = c => [c.name, c.section && c.section + ' 班', c.teacher, c.lab && '实验 ' + c.lab.section].filter(Boolean).join(' · ');
   const entry = api.entry;
   const manager = doc.createElement('div');
   manager.className = 'manager';
@@ -244,7 +244,10 @@ function createTimetableEditor(doc, toolbar, api, updateSchedule) {
   }
   function commit() {
     try {
-      const actual = api.commit(rows);
+      const actual = api.commit(rows, () => {
+        if (dirty()) say('实验班已更新。请核对草稿后重新载入。');
+        else reload();
+      });
       rows = actual;
       initial = signature();
       undo = []; tab = 'queue'; query.value = ''; replacing = ''; focusCode = '';

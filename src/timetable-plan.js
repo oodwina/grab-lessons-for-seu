@@ -25,7 +25,7 @@ function timetablePlan(preview, batch) {
   function fingerprint() {
     return JSON.stringify(plan.tasks.map(t => [t.current, t.codes.map(code => {
       const c = enrollDict[code];
-      return [code, c.courseBatch, c.classID, c.courseType, c.status];
+      return [code, c.courseBatch, c.classID, c.courseType, c.status, c.lab];
     })]));
   }
   function checkFresh() {
@@ -121,7 +121,7 @@ function timetablePlan(preview, batch) {
     return !!item && codes.length > 0 && codes.every(key => plan.compatible(catalog.get(key), item));
   }
 
-  function commit(draft) {
+  function commit(draft, refresh) {
     checkFresh();
     if (busyEditing()) throw new Error(inUse);
     if (document.getElementById('mask')?.style.display === 'block') {
@@ -172,6 +172,7 @@ function timetablePlan(preview, batch) {
     }
     for (const row of pending) append(row);
     const removed = Object.keys(enrollDict).filter(code => !next.dict[code]);
+    const added = Object.keys(next.dict).filter(code => !enrollDict[code]);
     const touched = new Set([...removed, ...draft.flatMap(row => row.codes)]);
     const cleanInput = value => core.parseCodes(value).filter(code => !touched.has(code)).join(' ');
     const input = document.getElementById('input-box');
@@ -201,6 +202,7 @@ function timetablePlan(preview, batch) {
     Components.reloadList();
     Components.refreshAlternates();
     methods.updateUIState();
+    for (const code of added) offerLab(code, preview, refresh);
     return read();
   }
   return { read, currentPage, page, canJoin, commit, types: availableTypes, entry: code => display.get(code) };

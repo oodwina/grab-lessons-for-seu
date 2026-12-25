@@ -1,7 +1,7 @@
 // The 55 redacted add responses show the envelope, not the original wording.
 // Match complete, unambiguous phrases. Never use the broad recorder hint here.
 // The return value is a fixed label suitable for inclusion in a redacted report.
-function matchCapacityReply(httpStatus, body) {
+function matchCapacityReply(httpStatus, body, hasLab = false) {
   if (httpStatus !== 200 || !body || typeof body !== 'object' || Array.isArray(body) ||
       !Object.hasOwn(body, 'code') || body.code !== 500 ||
       !Object.hasOwn(body, 'data') || body.data !== null ||
@@ -12,6 +12,7 @@ function matchCapacityReply(httpStatus, body) {
   const text = body.msg.trim().replace(/[。！!.]$/, '').trim();
   // Accept a fixed failure prefix only. Never strip arbitrary text or a second cause.
   const reason = text.replace(/^选课失败[，,:：！!。]\s*/, '');
+  if (hasLab && /^(?:该|本|此)?实验班(?:已满|课?容量(?:不足|已满))$/.test(reason)) return reason;
   const phrases = [
     '课容量已满', '课容量不足', '课程容量已满', '课程容量不足', '容量已满',
     '选课人数已满', '选课人数已达上限', '选课人数已达到上限', '人数已满',

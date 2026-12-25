@@ -112,8 +112,8 @@
   function clamp(value, min, max, fallback) {
     return Number.isFinite(Number(value)) ? Math.max(min, Math.min(max, Math.trunc(Number(value)))) : fallback;
   }
-  function definitiveError(message) {
-    runController?.abort();
+  function definitiveError(message, controller = runController) {
+    controller?.abort();
     return Object.assign(new Error(message), { definitive: true });
   }
   function normalizeSettings() {
@@ -123,9 +123,9 @@
     settings.mode.groupSize = core.groupSize(settings.mode.groupSize);
     settings.search.pageSize = clamp(settings.search.pageSize, 10, 100, 20);
     settings.search.pageDelay = clamp(settings.search.pageDelay, 1000, 60000, 1000);
-    settings.mode.cycleCount = clamp(settings.mode.cycleCount, -1, 10000, -1) || 1;
   }
   async function post(path, data, { json = false, batch = batchId() } = {}) {
+    const owner = isRunning ? runController : null;
     const base = new URL(window.axios.defaults.baseURL, location.href);
     if (base.origin !== location.origin || base.pathname.replace(/\/$/, '') !== '/xsxk') throw definitiveError('官网接口地址变化，已停止提交');
     const authKey = window.axiosKey || 'Authorization';
@@ -141,26 +141,30 @@
         body: json ? JSON.stringify(data) : new URLSearchParams(data).toString(),
       });
       if (!response.ok) {
-        if ([401, 402, 403, 429].includes(response.status)) throw definitiveError(`官网拒绝请求（HTTP ${response.status}），已停止，请检查登录状态`);
+        if ([401, 402, 403, 429].includes(response.status)) throw definitiveError(`官网拒绝请求（HTTP ${response.status}），已停止，请检查登录状态`, owner);
         throw new Error(`官网请求返回 HTTP ${response.status}，请检查登录和网络`);
       }
       let body;
       try { body = await response.json(); } catch (error) {
         if (controller.signal.aborted) throw error;
-        runController?.abort();
+        owner?.abort();
         throw new Error('官网返回了非 JSON 内容，请检查 VPN 或重新登录');
       }
       if (['401', '402', '403', '429'].includes(core.codeOf(body?.code))) {
-        throw definitiveError('登录失效或请求受限，已停止，请回官网检查');
+        throw definitiveError('登录失效或请求受限，已停止，请回官网检查', owner);
       }
       if (!body || body.code == null) {
-        runController?.abort();
+        owner?.abort();
         throw new Error('官网响应结构变化，已停止');
+      }
+      if (path === '/elective/clazz/test/list' && (controller.signal.aborted || response.redirected ||
+          (response.url && response.url !== base.origin + '/xsxk' + path) || batch !== batchId())) {
+        throw new Error('实验班名单来源变化，请重新查询');
       }
       if (path === '/elective/clazz/add' && !shouldStop && !runController?.signal.aborted && !controller.signal.aborted &&
           !response.redirected && (!response.url || response.url === base.origin + '/xsxk' + path) &&
           batch === batchId()) {
-        return core.addReply(body, response.status, batch, data.clazzId);
+        return core.addReply(body, response.status, batch, data.clazzId, data.testClazzId);
       }
       return body;
     } finally {
@@ -302,6 +306,7 @@
     },
     async resolveCodes(value, restoring = false) {
       searching = true;
+      const previous = new Set(Object.values(enrollDict));
       methods.updateUIState();
       let remaining = core.parseCodes(value);
       // A late success can settle a saved group during an asynchronous search.
@@ -338,6 +343,9 @@
         methods.saveData();
         Components.reloadList();
         methods.updateUIState();
+        if (!restoring) for (const [code, course] of Object.entries(enrollDict)) {
+          if (!previous.has(course)) offerLab(code);
+        }
       }
     },
     addEnrollDict(value, type = null, rows = null, showTip = true) {
@@ -360,6 +368,7 @@
         if (old && core.keyOf(old) === core.keyOf(found)) {
           const pending = core.pending(old.status);
           Object.assign(old, found, {
+            lab: found.hasTest ? old.lab || found.lab : undefined,
             status: pending ? old.status : found.status, message: pending ? old.message : '',
             projectName: found.projectName || old.projectName || '',
           });
@@ -390,6 +399,7 @@
       }
       if (plan.add(code, info)) {
         savePlan();
+        offerLab(code);
         tip({ type: 'success', message: `${info.courseName} 已添加到本地待选列表`, duration: 1500 });
       }
     },
@@ -398,6 +408,7 @@
     },
     async enroll() {
       if (runPromise || searching) return;
+      closeLabPicker?.();
       cancelRechecks();
       isRunning = true;
       shouldStop = false;
@@ -429,8 +440,28 @@
         const interval = methods.getCurrentInterval(settings);
         // In non-cyclic mode only tasks with a confirmed advance get another pass.
         let followups;
+        const choosing = new Map(), resumed = new Set();
+        function deferLab(course, retry, options, valid) {
+          // A human decision may take minutes. Free the slot and re-query on resume.
+          const choice = pickLab(course, course.lab, options, valid, signal).then(info => {
+            if (!valid()) return;
+            if (info) {
+              course.lab = info;
+              if (retry) retries.add(course);
+              resumed.add(course);
+              labNotes.delete(course);
+            } else {
+              if (!core.pending(course.status)) course.status = 'cancelled';
+              labNotes.set(course, '已跳过本次实验班选择');
+            }
+            methods.saveData();
+            Components.reloadList();
+          }).finally(() => choosing.delete(course));
+          choosing.set(course, choice);
+        }
         const send = async (course, retry) => {
             if (signal.aborted) return;
+            resumed.delete(course);
             checkBatch(originalBatch);
             const code = plan.active(originalBatch).find(key => enrollDict[key] === course);
             const task = plan.taskFor(code);
@@ -443,14 +474,33 @@
                 course.hasTest = found.hasTest;
               }
             }
-            if (!course.secretVal || course.hasTest || (String(grablessonsVue.sysParam.needBook) === '1' && String(grablessonsVue.lcParam.currentBatch.canSelectBook) === '1')) {
+            if (!course.secretVal || (String(grablessonsVue.sysParam.needBook) === '1' && String(grablessonsVue.lcParam.currentBatch.canSelectBook) === '1')) {
               if (!core.pending(course.status)) course.status = 'cancelled';
-              course.message = !course.secretVal ? '请重新搜索本课程，获取当前会话信息' : '本课程需填写实验班或教材选项，请使用官网选择';
+              course.message = !course.secretVal ? '请重新搜索本课程，获取当前会话信息' : '本课程需填写教材选项，请使用官网选择';
               tip({ type: 'warning', message: `${course.courseName}：${course.message}`, duration: 4000 });
               return;
             }
+            let lab;
+            if (course.hasTest) {
+              const valid = () => !signal.aborted && originalBatch === batchId() && plan.taskFor(code) === task &&
+                task.current === code && enrollDict[code] === course;
+              try {
+                lab = await prepareLab(course, mode.isCyclic, valid, options => deferLab(course, retry, options, valid));
+              } catch (error) {
+                if (error.definitive) throw error;
+                if (valid()) {
+                  if (!core.pending(course.status)) course.status = 'cancelled';
+                  const note = error.message?.includes('实验班') ? error.message : '实验班查询失败，请稍后重试';
+                  labNotes.set(course, note);
+                  Components.reloadList();
+                  tip({ type: 'warning', message: course.courseName + ' · ' + note, duration: 4000 });
+                }
+                return;
+              }
+              if (!valid() || !lab) return;
+            }
             checkSubmission(originalBatch);
-            await core.attempt({ course, ledger, signal, retry,
+            await core.attempt({ course, lab, cyclic: mode.isCyclic, ledger, signal, retry,
               submit: data => {
                 if (data.isConfirm) checkSubmission(originalBatch);
                 return post('/elective/clazz/add', data, { batch: originalBatch });
@@ -465,11 +515,12 @@
             const result = ledger.records.get(core.keyOf(course));
             if (plan.advance(task, result, mode.isCyclic)) {
               const next = enrollDict[task.current];
-              followups.add(next);
+              if (!mode.isCyclic) followups.add(next);
               methods.saveData();
               Components.reloadList();
               methods.updateUIState();
-              tip({ type: 'info', message: `${shortClass(course)} 满员，下一次尝试 ${shortClass(next)}`, duration: 2500 });
+              const pairName = item => shortClass(item) + (item.hasTest ? ' + 实验 ' + core.labSequence(item) : '');
+              tip({ type: 'info', message: `${pairName(course)} 满员，下一次尝试 ${pairName(next)}`, duration: 2500 });
             } else if (result?.confirmedFull && task.codes.length > 1 && !mode.isCyclic) {
               tip({ type: 'info', message: '当前班满员，本组已尝试完毕', duration: 2500 });
             }
@@ -479,10 +530,15 @@
           followups = new Set();
           await core.run({
             signal, mode, interval, send, retries,
-            getCourses: () => getCourses().filter(course => !pass || pass.has(course)),
+            getCourses: () => getCourses().filter(course => !choosing.has(course) &&
+              (mode.isCyclic || !pass || pass.has(course))),
           });
-          pass = followups;
-        } while (!signal.aborted && !mode.isCyclic && pass.size);
+          if (!signal.aborted && choosing.size && !resumed.size && !followups.size) {
+            await Promise.race(choosing.values());
+          }
+          pass = new Set([...followups, ...resumed]);
+          resumed.clear();
+        } while (!signal.aborted && (pass.size || choosing.size));
       })();
       try { await runPromise; }
       catch (error) {
@@ -520,7 +576,8 @@
       const sequence = distinguish && course.sequence ? ` [${course.sequence}]` : '';
       const project = course.projectName ? ` ${course.projectName}` : '';
       const number = core.electiveGroup(course) && (count || !key) ? ` ${course.courseNo}` : '';
-      return `${course.courseName}${number}${status}${sequence}${project}${count ? ' +' + count : ''}`;
+      const lab = course.hasTest && key ? ' · 实验 ' + core.labSequence(course) : '';
+      return `${course.courseName}${number}${status}${sequence}${project}${lab}${count ? ' +' + count : ''}`;
     },
   };
 

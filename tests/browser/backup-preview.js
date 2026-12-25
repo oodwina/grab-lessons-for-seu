@@ -5,10 +5,11 @@
   const groups = ['CX', 'RW', 'ZR', 'XL', 'MY'];
   const requested = new URLSearchParams(location.search).get('example');
   const pair = requested === 'PAIR';
+  const labs = requested === 'LAB';
   const group = pair ? 'CX' : groups.includes(requested) ? requested : '';
-  const type = group ? 'XGKC' : 'TYKC';
-  $('example').value = pair ? 'PAIR' : group || 'TYKC';
-  const storageKey = 'seu-preview-400-' + $('example').value;
+  const type = labs ? 'TJKC' : group ? 'XGKC' : 'TYKC';
+  $('example').value = labs ? 'LAB' : pair ? 'PAIR' : group || 'TYKC';
+  const storageKey = 'seu-preview-410-' + $('example').value;
   $('example').onchange = () => { location.search = '?example=' + $('example').value; };
   const records = new Map();
   const selected = new Set();
@@ -36,7 +37,21 @@
       c.YPSJDD = ['1-4周 星期二 第1-2节', '3-6周 星期四 第3-4节', '3-6周 星期二 第2-3节', '1-4周 星期四 第4-5节'][i];
     });
   }
-  const rows = group ? classes.map(c => ({ KCH: c.KCH, KCM: c.KCM, tcList: [c] })) :
+  const labRows = new Map();
+  if (labs) {
+    $('labHint').hidden = $('labReply').hidden = false;
+    classes.forEach((c,i) => {
+      Object.assign(c, {hasTest:'1', TYXMMC:'', KKDW:'示例学院', KCLB:'专业课', YPSJDD:'', SFYM:'0', YXRS: 28});
+      labRows.set(c.JXBID, ['01S01','01S02'].map((KXH,j) => ({
+        KXH, JXBID:c.JXBID+'-lab-'+j, SKJS:['林','宋','张'][i]+(j?'助教':'老师'),
+        SKSJ:[{SKXQ:j?3:5, KSJC:6, JSJC:9, SKZCMC:'8-14周(双)', SKDD:'实验楼 '+(201+i)}],
+      })));
+    });
+    document.querySelector('.instructions').textContent = '点「一键预填」，依次绑定三个理论班的实验班。尝试给 01 班选 01S02，给 02 班选 01S01。模拟明确满员后观察下方提交记录。';
+    document.querySelector('.course-heading h2').textContent = '机器人智能导论 · B6210061';
+    $('timetableHelp').textContent = '勾选下方的容量不足，再开始循环抢课。每次点「实验班容量不足」，观察 01 → 02 → 03 → 01。切换模拟课表中的理论班可预览各自的实验时间。';
+  }
+  const rows = labs ? [{KCH:'B6210061', KCM:'机器人智能导论', tcList: classes}] : group ? classes.map(c => ({ KCH: c.KCH, KCM: c.KCM, tcList: [c] })) :
     [{ KCH: 'B18M0040', KCM: '体育示例', tcList: classes }];
   const order = pair ? '两组备选' : group ? '001 → 002' : '01 → 02 → 03';
   if (pair) {
@@ -97,8 +112,8 @@
         })}));
         return notice('其他教学班的推送不会改变当前请求。');
       }
-      if (['full', 'conflict', 'number', 'missing', 'mixed', 'stringCode'].includes(mode)) {
-        const msg = { full: '课容量已满', conflict: '时间冲突', number: '课容量已满',
+      if (['full', 'labFull', 'conflict', 'number', 'missing', 'mixed', 'stringCode'].includes(mode)) {
+        const msg = { full: '课容量已满', labFull: '实验班容量不足', conflict: '时间冲突', number: '课容量已满',
           missing: '选课失败', mixed: '课容量已满或时间冲突', stringCode: '课容量已满' }[mode];
         req.resolve(reply({code: mode === 'stringCode' ? '500' : 500, msg, data: mode === 'number' ? { SFYM: 1 } : null}));
         discard(req);
@@ -126,11 +141,11 @@
   for (const c of classes) {
     const card = document.createElement('div');
     card.className = 'el-card jxb-card' + (group ? ' el-collapse-item' : '');
-    const heading = group ? '<div class="course-id">' + c.KCH + '</div>' + c.KCM + ' [' + c.KXH + '] ' + c.SKJS :
+    const heading = labs ? '[' + c.KXH + '] ' + c.SKJS + ' · 含实验班' : group ? '<div class="course-id">' + c.KCH + '</div>' + c.KCM + ' [' + c.KXH + '] ' + c.SKJS :
       '<span>[' + c.KXH + '</span> <span>-' + c.TYXMMC + '</span> <span>]' + c.SKJS + '</span>';
     card.innerHTML = '<div class="el-card__body"><div class="card-item">' +
       '<div class="one-row">' + heading + '</div>' +
-      '<p>' + (pair ? c.YPSJDD : '页面人数　30 / 30') + '</p>' +
+      '<p>' + (labs ? '两个配套实验班' : pair ? c.YPSJDD : '页面人数　30 / 30') + '</p>' +
       '<div class="el-row"><button class="el-button el-button--mini is-round">选择</button></div></div></div>';
     card.querySelector('button').onclick = () => notice('请用「添加」加入本地任务，演示页的「选择」不提交。');
     document.querySelector('.courses').append(card);
@@ -177,15 +192,22 @@
       return reply({ code: 200, data: [...selected].map(JXBID => ({ JXBID })) });
     }
     if (target.pathname === '/xsxk/elective/clazz/list') return reply({ code: 200, data: { rows, total: rows.length } });
-    if (target.pathname !== '/xsxk/elective/clazz/add') throw new Error('未识别的离线请求');
     const params = new URLSearchParams(options.body);
     const clazzId = params.get('clazzId');
+    if (labs && target.pathname === '/xsxk/elective/clazz/test/list') {
+      const full = $('labFull').checked;
+      log('查询实验班　' + clazzId + (full ? ' · 名单提示容量不足' : ''));
+      return reply({code:200, data:labRows.get(clazzId)?.map(row => ({ ...row, SFYM: full ? '1' : '0' }))});
+    }
+    if (target.pathname !== '/xsxk/elective/clazz/add') throw new Error('未识别的离线请求');
+    const attached = labRows.get(clazzId)?.find(r => r.JXBID === params.get('testClazzId'));
+    if (labs && !attached) throw new Error('实验班与理论班不匹配');
     const course = classes.find(c => c.JXBID === clazzId);
     if (!course || params.get('clazzType') !== type || params.get('secretVal') !== course.secretVal) {
       throw new Error('课程类型或教学班凭据不匹配，请重置演示');
     }
     const requestId = 'R' + String(++requests).padStart(3, '0');
-    const title = group ? course.KCH + ' · ' + course.KCM + ' [' + course.KXH + ']' : course.KXH + ' 班 · ' + course.TYXMMC;
+    const title = labs ? '理论 ' + course.KXH + ' + 实验 ' + attached.KXH : group ? course.KCH + ' · ' + course.KCM + ' [' + course.KXH + ']' : course.KXH + ' 班 · ' + course.TYXMMC;
     return new Promise((resolve, reject) => {
       const option = new Option(requestId + '　' + title, requestId, true, true);
       const req = { requestId, clazzId, title, resolve, signal: options.signal, option, queued: false };

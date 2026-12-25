@@ -72,7 +72,7 @@
     if (openMenu && !openMenu.menu.contains(event.target) && event.target !== openMenu.trigger) Components.closeAlternates();
   }, true);
   document.addEventListener('keydown', event => {
-    if (openMenu && event.key === 'Escape') {
+    if (openMenu && event.key === 'Escape' && !document.getElementById('seu-lab-picker')) {
       openMenu.trigger.focus();
       Components.closeAlternates();
     }
@@ -122,6 +122,7 @@
           return;
         }
         savePlan();
+        offerLab(button.dataset.seuCourseCode);
         tip({ type: 'success', message: shortClass(fresh) + ' 已加入备选', duration: 1600 });
       });
       menu.append(option);
@@ -175,6 +176,7 @@
     content.append(editor);
     const codes = task.codes.slice();
     const detached = new Set();
+    const labs = new Map();
     const canEdit = editable(task);
     const group = core.electiveGroup(current);
     function draw() {
@@ -188,6 +190,27 @@
         caption.append(altNode('span', index ? '备选' + index : '首选', 'seu-rank'),
           document.createTextNode(shortClass(enrollDict[code]) + (active === code && codes.length > 1 ? ' · 当前' : '')));
         row.append(caption);
+        const course = enrollDict[code];
+        if (course.hasTest) {
+          const info = labs.get(course) || course.lab || { sequence: '01S01' };
+          const text = ['实验班 ' + info.sequence, info.teacherName, labTime(info)].filter(Boolean).join(' · ');
+          caption.append(altNode('small', text));
+          if (canEdit) {
+            const choose = altNode('button', '选择实验班', 'seu-edit-lab');
+            choose.type = 'button';
+            choose.onclick = async () => {
+              choose.disabled = true;
+              choose.textContent = '查询中…';
+              const valid = () => choose.isConnected && editable(task) && course === enrollDict[code];
+              const options = await queryPreference(course);
+              if (!valid()) return;
+              const selected = await pickLab(course, info, options, valid);
+              if (selected) labs.set(course, selected);
+              if (valid()) draw();
+            };
+            caption.append(choose);
+          }
+        }
         if (canEdit) {
           const controls = altNode('div', '', 'seu-tools');
           const control = (label, action, disabled, click) => {
@@ -246,6 +269,11 @@
         return;
       }
       for (const item of removedItems) ledger.records.delete(core.keyOf(item));
+      for (const [item, lab] of labs) {
+        if (!Object.values(enrollDict).includes(item)) continue;
+        item.lab = lab;
+        labNotes.delete(item);
+      }
       savePlan();
     };
     const popup = Components.createPopUp('详细信息', content, save, 43, 50);

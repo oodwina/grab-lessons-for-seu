@@ -259,6 +259,7 @@
               }),
               ...keys.map((key) => {
                   const previousConflict = serverConflicts.get(enrollDict[key]);
+                  const labNote = labNotes.get(enrollDict[key]);
                   return self.createNode({
                     tagName: "tr",
                     obj: {
@@ -271,10 +272,12 @@
                           style: `text-align: center`,
                         },
                         text: methods.displayCourse(enrollDict[key], key),
-                        children: previousConflict ? [self.createNode({
+                        children: [labNote && self.createNode({
+                          tagName: "div", text: labNote, obj: { class: "seu-lab-note" },
+                        }), previousConflict && self.createNode({
                           tagName: "div", text: "上次回执 · " + previousConflict,
                           obj: { class: "seu-server-conflict" },
-                        })] : [],
+                        })].filter(Boolean),
                       }),
                       self.createNode({
                         tagName: "td",
@@ -725,6 +728,7 @@
                 text: " 循环抢课",
                 obj: {
                   for: "multi-cycle",
+                  title: "不限轮数。当前组合明确满员才递补，最后一组满员后回到首选。选课成功或手动停止后结束。",
                 },
               }),
             ],

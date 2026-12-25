@@ -64,6 +64,7 @@ button#preset{font-weight:550;background:#eef5fe;color:#1660ab;border-color:#cee
 <label class="example-label">演示场景
 <select id="example">
 <option value="TYKC">体育课 · 同课不同班</option>
+<option value="LAB">实验班 · 随理论班递补</option>
 <option value="PAIR">模拟课表 · 两组备选</option>
 <option value="CX">通选课 · B00CX</option>
 <option value="RW">通选课 · B00RW</option>
@@ -86,9 +87,11 @@ button#preset{font-weight:550;background:#eef5fe;color:#1660ab;border-color:#cee
 <div class="top"><h2>模拟服务器回执</h2><button type="button" id="reset">重置演示</button></div>
 <p class="small">请在 15 秒内选择回应。仅当前提交直接返回 HTTP 200、数字业务码 500、data 为 null 且提示明确满员时递补。入队后约 20 秒未收到结果会自动核实。</p>
 <div id="result" role="status">等待开始</div>
+<label id="labHint" hidden><input id="labFull" type="checkbox"> 模拟实验班名单显示容量不足（下次查询生效）</label>
 <select id="activeRequest" aria-label="待处理的模拟请求"></select>
 <div class="line">
   <button id="full" class="el-button--primary" data-reply="full">明确满员 · 业务码 500</button>
+  <button id="labReply" data-reply="labFull" hidden>实验班容量不足 · 业务码 500</button>
   <button data-reply="success">选课成功</button>
   <button data-reply="conflict">时间冲突</button>
   <button data-reply="missing">普通失败 · 业务码 500</button>

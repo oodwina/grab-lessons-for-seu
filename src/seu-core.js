@@ -32,6 +32,38 @@ function createSeuCore(matchCapacityReply) {
     }));
   }
 
+  // A lab is a preference on its parent, never an independent plan entry.
+  // Only the current list response supplies IDs. Never persist a raw lab row.
+  const labSequence = course => course.lab?.sequence || '01S01';
+  const validLab = value => typeof value === 'string' && /^[A-Z0-9_-]{1,32}$/.test(value);
+  function labOptions(rows, course) {
+    if (!Array.isArray(rows)) return [];
+    const seen = new Set(), ids = new Set();
+    const options = [];
+    for (const row of rows) {
+      const sequence = codeOf(row?.KXH).trim().toUpperCase();
+      const id = typeof row?.JXBID === 'string' || Number.isSafeInteger(row?.JXBID) ? String(row.JXBID).trim() : '';
+      if (!validLab(sequence) || !id || id === course.classID || seen.has(sequence) || ids.has(id) ||
+          (row.KCH && String(row.KCH).trim().toUpperCase() !== course.courseNo)) return [];
+      seen.add(sequence);
+      ids.add(id);
+      const info = {
+        sequence, teacherName: codeOf(row.SKJS).trim(),
+        location: codeOf(row.YPSJDD || row.teachingPlace).replace(/<br\s*\/?>/gi, '\n').trim(),
+        meetings: meetings(row.SKSJ),
+      };
+      const fullFlag = [row.SFYM, row.XKSM].some(flag => codeOf(flag) === '1');
+      const detail = codeOf(row.BKXYY).trim();
+      const reasons = [codeOf(row.SFCT) === '1' && '时间冲突', codeOf(row.SFXZXK) === '1' && '选课限制',
+        fullFlag && '容量不足', detail].filter(Boolean);
+      // A capacity hint can be stale. It can never advance a task; only addReply can do that.
+      const capacityOnly = reasons.length > 0 && reasons.every(text =>
+        /^(?:实验班)?(?:课)?容量(?:不足|已满)$/.test(text) || text === '实验班已满');
+      options.push({ id, parent: keyOf(course), info, reason: [...new Set(reasons)].join('、'), capacityOnly });
+    }
+    return options;
+  }
+
   function findCourse(code, rows, type, batch) {
     for (const course of rows || []) {
       const classes = Array.isArray(course.tcList) ? course.tcList : [course];
@@ -51,6 +83,7 @@ function createSeuCore(matchCapacityReply) {
           totalCapacity: teacher.KRL ?? teacher.classCapacity ?? '',
           courseNature: teacher.KCXZ || course.KCXZ || '', courseCategory: teacher.KCLB || course.KCLB || '',
           hasTest: codeOf(teacher.hasTest) === '1', hasBook: codeOf(teacher.hasBook) === '1',
+          ...(codeOf(teacher.hasTest) === '1' ? { lab: { sequence: '01S01' } } : {}),
           selected: codeOf(teacher.SFYX) === '1', status: 'ready', message: '',
         };
       }
@@ -81,8 +114,8 @@ function createSeuCore(matchCapacityReply) {
   // Only the transport wrapper of the original add operation can attach this
   // metadata. Never trust an httpStatus, class or batch asserted by JSON itself.
   const submitMeta = new WeakMap();
-  function addReply(body, status, batch, classID) {
-    if (body && typeof body === 'object') submitMeta.set(body, { status, batch, classID });
+  function addReply(body, status, batch, classID, labId) {
+    if (body && typeof body === 'object') submitMeta.set(body, { status, batch, classID, labId });
     return body;
   }
   // A record can be consumed only until the next attempt for this course.
@@ -128,6 +161,8 @@ function createSeuCore(matchCapacityReply) {
       if (data.batchId != null && String(data.batchId) !== String(batch)) return false;
       const record = this.records.get(`${batch}:${data.clazzId}`);
       if (!record || !pending(record.state)) return false;
+      if (record.labId && [data.testTeachingClassID, data.testClazzId].some(id => id != null && id !== '' &&
+          String(id) !== record.labId)) return false;
       if (record.requestId && data.requestId != null && data.requestId !== record.requestId) return false;
       const success = codeOf(packet.code) === '200';
       // An asynchronous notification never authorizes advancing the task.
@@ -152,16 +187,24 @@ function createSeuCore(matchCapacityReply) {
     }
   }
 
-  async function attempt({ course, ledger, submit, confirm, verify, signal, retry = false, timeoutMs = 20000 }) {
+  async function attempt({ course, lab, cyclic = false, ledger, submit, confirm, verify, signal, retry = false, timeoutMs = 20000 }) {
     if (signal?.aborted) return 'cancelled';
+    const payload = { clazzType: course.courseType, clazzId: course.classID, secretVal: course.secretVal };
+    if (course.hasTest) {
+      if (!lab?.id || lab.parent !== keyOf(course) || lab.info?.sequence !== labSequence(course) ||
+          (lab.reason && !(cyclic && lab.capacityOnly))) return 'cancelled';
+      payload.testClazzId = lab.id;
+      payload.needBook = '';
+    }
     const record = ledger.start(course, retry);
     if (!record) return 'unknown';
+    record.labId = payload.testClazzId;
     const unresolved = message => {
       if (signal?.reason === manualStop) ledger.change(record, 'paused', '已暂停，再次开始时先核对官网已选课程');
       else ledger.change(record, 'unknown', message || '提交结果待核实，请查看官网已选课程');
     };
     try {
-      let response = await submit({ clazzType: course.courseType, clazzId: course.classID, secretVal: course.secretVal });
+      let response = await submit({ ...payload });
       if (terminal(record.state)) return record.state;
       if (codeOf(response?.code) === '301') {
         const confirmed = signal?.aborted ? false : await untilStopped(confirm(response.msg || '此课程需要再次确认'), signal);
@@ -174,7 +217,7 @@ function createSeuCore(matchCapacityReply) {
           ledger.change(record, 'cancelled', '已停止');
           return record.state;
         }
-        response = await submit({ clazzType: course.courseType, clazzId: course.classID, secretVal: course.secretVal, isConfirm: 1 });
+        response = await submit({ ...payload, isConfirm: 1 });
       }
       if (terminal(record.state)) return record.state;
       if (codeOf(response?.code) !== '200') {
@@ -184,9 +227,9 @@ function createSeuCore(matchCapacityReply) {
           unresolved();
           return record.state;
         }
-        if (meta && meta.batch === course.courseBatch && meta.classID === course.classID &&
+        if (meta && meta.batch === course.courseBatch && meta.classID === course.classID && meta.labId === record.labId &&
             record.state === 'submitting' && ledger.records.get(keyOf(course)) === record) {
-          record.confirmedFull = !!matchCapacityReply(meta.status, response);
+          record.confirmedFull = !!matchCapacityReply(meta.status, response, !!record.labId);
         }
         ledger.change(record, 'failed', response?.msg || '服务器拒绝提交');
         return record.state;
@@ -233,13 +276,11 @@ function createSeuCore(matchCapacityReply) {
 
   async function run({ getCourses, send, mode, interval, signal, retries = new Set(), sleep = delay }) {
     const active = new Map();
-    let rounds = 0;
     let failed = false, failure;
     const width = mode.isGrouped ? groupSize(mode.groupSize) : 1;
     const pauseMs = intervalMs(interval, mode.isGrouped);
-    const limit = mode.isCyclic ? (mode.cycleCount > 0 ? mode.cycleCount : Infinity) : 1;
     try {
-      while (!signal.aborted && !failed && rounds++ < limit) {
+      while (!signal.aborted && !failed) {
         const courses = getCourses().filter(c => c.status !== 'cancelled' && c.status !== 'success' &&
           (!pending(c.status) || (resumable(c.status) && retries.has(c))));
         if (!courses.length) break;
@@ -267,6 +308,7 @@ function createSeuCore(matchCapacityReply) {
         }
         // A new cycle cannot overtake unresolved attempts from the previous cycle.
         await Promise.all(active.values());
+        if (!mode.isCyclic) break;
       }
     } finally {
       await Promise.allSettled(active.values());
@@ -373,6 +415,8 @@ function createSeuCore(matchCapacityReply) {
         const raw = table[code];
         if (!raw?.classID || !raw.courseBatch) return null;
         const { secretVal, token, ...item } = raw;
+        if (item.hasTest && !validLab(item.lab?.sequence)) item.lab = { sequence: '01S01' };
+        if (!item.hasTest) delete item.lab;
         item.courseBatch = String(item.courseBatch);
         item.status = savedState(item.status);
         item.message = item.status === 'paused' ? '已暂停' : item.status === 'unknown' ?
@@ -420,6 +464,6 @@ function createSeuCore(matchCapacityReply) {
     return { version: 360, enrollDict: cleanCourses, settings: cleanSettings };
   }
 
-  return { codeOf, manualStop, pending, savedState, keyOf, groupSize, intervalMs, parseCodes, findCourse, selectedIds, containsClass, electiveGroup, addReply, Ledger, CoursePlan, attempt, delay, untilStopped, run, serializable };
+  return { codeOf, manualStop, pending, savedState, keyOf, groupSize, intervalMs, parseCodes, findCourse, labSequence, validLab, labOptions, selectedIds, containsClass, electiveGroup, addReply, Ledger, CoursePlan, attempt, delay, untilStopped, run, serializable };
 }
 if (typeof module !== 'undefined' && module.exports) module.exports = createSeuCore(require('./capacity.js'));

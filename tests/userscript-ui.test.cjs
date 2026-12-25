@@ -463,7 +463,7 @@ test('刷新后其他菜单的同一教学班不能覆盖原类别和凭据', as
   } finally { f.dom.window.close(); }
 });
 
-test('沿用原版的志愿轮次、实验班与教材处理', async () => {
+test('志愿轮次、实验班查询失败与教材选项均不裸提交', async () => {
   const f = await fixture('mobile', undefined, 'queued', w => {
     w.grablessonsVue.courseList[0].tcList[0].hasTest = '1';
   });
@@ -471,10 +471,11 @@ test('沿用原版的志愿轮次、实验班与教材处理', async () => {
     f.w.document.querySelector('.add-course-button').click();
     const vue = f.w.grablessonsVue;
     const batch = vue.lcParam.currentBatch;
+    assert.deepEqual(f.calls.map(c => c.path), ['/xsxk/elective/clazz/test/list']);
     vue.lcParam.currentBatch = { ...batch, typeCode: '01' };
     start(f);
     await sleep(10);
-    assert.equal(f.calls.length, 0);
+    assert.equal(f.calls.length, 1);
     vue.lcParam.currentBatch = batch;
     start(f);
     await sleep(10);
@@ -487,7 +488,8 @@ test('沿用原版的志愿轮次、实验班与教材处理', async () => {
     start(f);
     await sleep(10);
     assert.equal(f.calls.filter(c => c.path.endsWith('/add')).length, 0);
-    assert.equal(f.messages.filter(m => /实验班或教材/.test(m.message)).length, 2);
+    assert.ok(f.messages.some(m => /实验班查询失败/.test(m.message)));
+    assert.ok(f.messages.some(m => /教材选项/.test(m.message)));
   } finally { f.dom.window.close(); }
 });
 
@@ -1082,6 +1084,271 @@ const chooseBackup = (f, seq, target = '01') => {
 const localPlan = f => JSON.parse(f.w.localStorage.getItem('july'));
 const details = f => [...f.w.document.querySelectorAll('#seu-list-wrap button')].find(b => b.textContent === '更多').click();
 const editClick = (f, text, idx = 0) => [...f.w.document.querySelectorAll('.seu-temp button')].filter(b => b.textContent === text)[idx].click();
+
+const labRows = () => ['01S01', '01S02'].map((KXH,i) => ({
+  KXH, JXBID: 'private-lab-'+i, SKJS: '实验教师'+i, YPSJDD: '8-14周(双) 星期五 6-9节',
+  secretVal: 'private-lab-secret', token: 'private-lab-token',
+}));
+async function labFixture(t, { open = true, stored, labs = () => response(labRows()), add } = {}) {
+  const queries = [], sends = [];
+  const f = await fixture('desktop', stored || saved({}, { isCyclic:false }), 'queued', w => {
+    setupAlternates(w);
+    w.grablessonsVue.courseList[0].tcList[0].hasTest = '1';
+    w.grablessonsVue.lcParam.currentBatch.canSelect = open ? '1' : '0';
+    const fetch = w.fetch, timer = w.setTimeout.bind(w);
+    w.setTimeout = (fn,ms,...args) => timer(fn, ms === 1000 ? 8 : ms,...args);
+    w.fetch = async (url, options) => {
+      const params = Object.fromEntries(new URLSearchParams(options.body));
+      if (url.endsWith('/test/list')) {
+        queries.push(params);
+        return labs(params, queries.length);
+      }
+      if (url.endsWith('/add')) {
+        sends.push(params);
+        if (add) return add(params, sends.length);
+      }
+      return fetch(url,options);
+    };
+  });
+  t.after(() => f.w.close());
+  const by = s => f.w.document.querySelector(s);
+  const wait = async predicate => {
+    for (let i=0;i<100;i++) {
+      if (predicate()) return;
+      await sleep(8);
+    }
+    assert.fail(listText(f)+' '+JSON.stringify(f.messages));
+  };
+  return Object.assign(f,{queries,sends,by,wait,openBatch(){f.w.grablessonsVue.lcParam.currentBatch.canSelect='1';}});
+}
+
+test('实验班从模拟课表添加，在课表页弹出并刷新实验时间，同时提示冲突',async t=>{
+  const f=await labFixture(t);
+  const pop=new JSDOM('').window;
+  t.after(()=>pop.close());
+  f.w.open=()=>pop;
+  f.w.grablessonsVue.courseList[0].tcList[1].SKSJ=[{SKXQ:5,KSJC:7,JSJC:8,SKZCMC:'8-10周'}];
+  f.by('#seu-timetable-button').click();
+  const {click,by,item}=managerUI(pop.document);
+  click('.manage-toggle');
+  click(item('B09P000101','.add'));
+  click(item('B09P000102','.add'));
+  click('.save');
+  await f.wait(()=>pop.document.querySelector('.seu-lab-confirm'));
+  assert.equal(f.by('#seu-lab-picker'),null);
+  click('[data-sequence="01S02"]');
+  click('.seu-lab-confirm');
+  await f.wait(()=>by('.grid').textContent.includes('01S02'));
+  assert.match(by('.time-warning').textContent,/星期五.*8、10 周/);
+  assert.match(f.by('.seu-time-warning').textContent,/01S02/);
+  assert.equal(f.sends.length,0);
+});
+
+test('实验班可在未开选时手填，按编码添加的课程保留绑定并直接匹配',async t=>{
+  const f=await labFixture(t,{open:false});
+  const input=f.by('#seu-input-box');
+  input.value='B09P000101';
+  input.dispatchEvent(new f.w.KeyboardEvent('keydown',{key:'Enter'}));
+  await f.wait(()=>f.by('.delete-button'));
+  details(f);
+  f.by('.seu-edit-lab').click();
+  await f.wait(()=>f.by('#seu-lab-picker input'));
+  const manual=f.by('#seu-lab-picker input');
+  manual.value='01s02';
+  manual.dispatchEvent(new f.w.Event('input'));
+  f.by('.seu-lab-confirm').click();
+  await sleep(10);
+  editClick(f,'保存');
+  assert.equal(f.queries.length,0);
+  f.openBatch();
+  start(f);
+  await f.wait(()=>f.sends.length);
+  assert.equal(f.sends[0].testClazzId,'private-lab-1');
+  pushResult(f.w);
+});
+
+test('实验班开选前只存默认号，开选后唯一匹配用实时 ID，301 保留组合并过滤错班推送', async t => {
+  const f = await labFixture(t,{open:false,labs:()=>response(labRows().slice(0,1)),add:(_,n)=>({
+    ok:true,status:200,json:async()=>n===1?{code:301,msg:'再次确认'}:{code:200,data:null}
+  })});
+  buttonsFor(f,'01').click();
+  assert.equal(localPlan(f).enrollDict.B09P000101.lab.sequence,'01S01');
+  assert.equal(f.queries.length,0);
+  f.openBatch();
+  start(f);
+  await f.wait(()=>f.sends.length===2);
+  assert.deepEqual(f.queries,[{clazzType:'TJKC',clazzId:teacher.JXBID}]);
+  const form = {clazzType:'TJKC',clazzId:teacher.JXBID,secretVal:teacher.secretVal,testClazzId:'private-lab-0',needBook:''};
+  assert.deepEqual(f.sends,[form,{...form,isConfirm:'1'}]);
+  const push = id => f.w.grablessonsVue.sock.dispatchEvent(new f.w.MessageEvent('message',{
+    data:JSON.stringify({code:200,data:{operationType:'1',clazzId:teacher.JXBID,testTeachingClassID:id}})
+  }));
+  push('wrong-lab');
+  assert.match(listText(f),/排队中/);
+  push('private-lab-0');
+  assert.equal(localPlan(f).tasks.length,0);
+});
+
+test('实验班添加弹窗保存偏好，更多取消与保存分离，刷新不沿用旧 ID', async t => {
+  const f=await labFixture(t);
+  buttonsFor(f,'01').click();
+  await f.wait(()=>f.by('.seu-lab-confirm'));
+  assert.match(f.by('#seu-lab-picker').textContent,/实验教师1.*8-14周/);
+  assert.equal(f.by('[aria-pressed="true"].seu-lab-choice').dataset.sequence,'01S01');
+  f.by('.seu-lab-confirm').click();
+  await sleep(10);
+  for (const action of ['取消','保存']) {
+    details(f);
+    f.by('.seu-edit-lab').click();
+    await f.wait(()=>f.by('.seu-lab-confirm'));
+    f.by('[data-sequence="01S02"]').click();
+    f.by('.seu-lab-confirm').click();
+    await sleep(10);
+    editClick(f,action);
+    assert.equal(localPlan(f).enrollDict.B09P000101.lab.sequence,action==='取消'?'01S01':'01S02');
+  }
+  const stored=f.w.localStorage.getItem('july');
+  assert.doesNotMatch(stored,/private-lab|secretVal|testClazzId/);
+  const g=await labFixture(t,{stored,labs:()=>response(labRows().map(row=>({...row,JXBID:row.KXH+'-updated'})))});
+  assert.equal(g.queries.length,0);
+  assert.match(listText(g),/01S02/);
+  start(g);
+  await g.wait(()=>g.sends.length);
+  assert.equal(g.sends[0].testClazzId,'01S02-updated');
+  pushResult(g.w);
+});
+
+test('实验班选择期间普通任务继续，手动选择后仅恢复对应理论班',async t=>{
+  const f=await labFixture(t,{open:false});
+  buttonsFor(f,'01').click();
+  buttonsFor(f,'02').click();
+  f.openBatch();
+  start(f);
+  await f.wait(()=>f.sends.length===1 && f.by('.seu-lab-confirm'));
+  assert.equal(f.sends[0].clazzId,'class-02');
+  assert.equal(f.sends[0].testClazzId,undefined);
+  pushResult(f.w,undefined,'class-02');
+  f.by('[data-sequence="01S02"]').click();
+  f.by('.seu-lab-confirm').click();
+  await f.wait(()=>f.sends.length===2);
+  assert.equal(f.sends[1].testClazzId,'private-lab-1');
+  pushResult(f.w);
+  assert.equal(localPlan(f).tasks.length,0);
+});
+
+test('实验班取名单期间停止、切轮次或取消选择均不提交，迟到名单不能重启任务',async t=>{
+  for (const mode of ['stop','batch','cancel','stopDialog']) {
+    let resolve;
+    const f=await labFixture(t,{open:false,labs:()=>new Promise(r=>{resolve=r;})});
+    buttonsFor(f,'01').click();
+    f.openBatch();
+    start(f);
+    await f.wait(()=>resolve);
+    if (mode==='stop') stop(f);
+    if (mode==='batch') f.w.grablessonsVue.lcParam.currentBatch.code='other';
+    resolve(response(labRows()));
+    if (mode==='cancel'||mode==='stopDialog') {
+      await f.wait(()=>f.by('#seu-lab-picker'));
+      f.by('#seu-lab-picker footer button:nth-child('+(mode==='cancel'?2:1)+')').click();
+    }
+    await f.wait(()=>!f.by('#seu-enroll-button').disabled);
+    assert.equal(f.sends.length,0);
+    assert.equal(f.by('#seu-lab-picker'),null);
+    assert.equal(localPlan(f).enrollDict.B09P000101.status,'ready');
+  }
+});
+
+const labRejection = msg => ({ok:true, status:200, json:async()=>({code:500,data:null,msg})});
+test('忽略旧轮数，三班组持续循环 ABC，独立任务同时继续，手动停止生效',async t=>{
+  const f=await labFixture(t,{open:false, stored:saved({}, {isCyclic:true,cycleCount:2,isAsync:true,isGrouped:true,groupSize:2}),
+    labs:({clazzId},n)=>response([{...labRows()[0],JXBID:clazzId+'-lab-'+n,XKSM:'1'}]),
+    add:()=>labRejection('课容量不足')});
+  const row=f.w.grablessonsVue.courseList[0];
+  row.tcList.forEach(c=>c.hasTest='1');
+  buttonsFor(f,'01').click();
+  chooseBackup(f,'02');
+  chooseBackup(f,'03');
+  f.w.grablessonsVue.courseList.push({KCH:'B09P0002',KCM:'独立',tcList:[{...teacher,JXBID:'single'}]});
+  const input=f.by('#seu-input-box');
+  input.value='B09P000201';
+  input.dispatchEvent(new f.w.KeyboardEvent('keydown',{key:'Enter'}));
+  await f.wait(()=>localPlan(f).tasks.length===2);
+  assert.equal(Object.hasOwn(localPlan(f).settings.mode,'cycleCount'),false);
+  f.openBatch();
+  start(f);
+  await f.wait(()=>f.sends.filter(s=>s.testClazzId).length>=10);
+  stop(f);
+  await f.wait(()=>!f.by('#seu-enroll-button').disabled);
+  const abc=[teacher.JXBID,'class-02','class-03'];
+  const sent=f.sends.filter(s=>s.clazzId!=='single').map(s=>s.clazzId);
+  assert.deepEqual(sent,sent.map((_,i)=>abc[i%3]));
+  assert.ok(f.sends.filter(s=>s.clazzId==='single').length>=10);
+  assert.deepEqual(f.sends.filter(s=>s.testClazzId).map(s=>s.testClazzId),f.queries.map((q,i)=>q.clazzId+'-lab-'+(i+1)));
+  assert.equal(localPlan(f).tasks[0].current,'B09P00010'+(sent.length%3+1));
+});
+
+test('循环只尝试原绑定，名单满员、普通失败或混合原因不授权递补，入队后不再发送',async t=>{
+  const f=await labFixture(t,{open:false, stored:saved({}, {isCyclic:true}),
+    labs:()=>response([{...labRows()[0],SFYM:'1'},labRows()[1]]),
+    add:(_,n)=>n===1?labRejection('普通失败'):n===2?labRejection('实验班容量不足或时间冲突'):response(null)});
+  buttonsFor(f,'01').click();
+  chooseBackup(f,'02');
+  f.openBatch();
+  start(f);
+  await f.wait(()=>listText(f).includes('排队中'));
+  await sleep(40);
+  assert.equal(f.sends.length,3);
+  assert.ok(f.sends.every(s=>s.clazzId===teacher.JXBID && s.testClazzId==='private-lab-0'));
+  assert.equal(f.by('#seu-lab-picker'),null);
+  pushResult(f.w);
+  await f.wait(()=>localPlan(f).tasks.length===0);
+});
+
+test('循环模式下单个实验班容量不足持续重试，手动停止可结束',async t=>{
+  const f=await labFixture(t,{open:false, stored:saved({}, {isCyclic:true}),
+    labs:()=>response([{...labRows()[0],BKXYY:'课容量不足'}]),add:()=>labRejection('实验班容量不足')});
+  buttonsFor(f,'01').click();
+  f.openBatch();
+  start(f);
+  await f.wait(()=>f.sends.length>=3);
+  stop(f);
+  await f.wait(()=>!f.by('#seu-enroll-button').disabled);
+  const count=f.sends.length;
+  await sleep(40);
+  assert.equal(f.sends.length,count);
+  assert.ok(f.sends.every(s=>s.testClazzId==='private-lab-0'));
+  assert.equal(localPlan(f).tasks.length,1);
+});
+
+test('实验班容量不足与冲突、限制或其他原因同时存在，循环也不发送',async t=>{
+  for(const extra of [{SFCT:'1'},{SFXZXK:1},{BKXYY:'选课限制'},{BKXYY:'课容量不足或时间冲突'}]){
+    const f=await labFixture(t,{open:false, stored:saved({}, {isCyclic:true,cycleCount:2}),
+      labs:()=>response([{...labRows()[0],SFYM:'1',...extra}])});
+    buttonsFor(f,'01').click();
+    chooseBackup(f,'02');
+    f.openBatch();
+    start(f);
+    await f.wait(()=>!f.by('#seu-enroll-button').disabled);
+    assert.deepEqual(f.sends,[]);
+    assert.equal(localPlan(f).tasks[0].current,'B09P000101');
+  }
+});
+
+test('实验班名单、限制或冲突不能触发递补，失配也不回退到第一个实验班',async t=>{
+  const [first,second]=labRows();
+  for(const rows of [[],[first,first],[{...first,JXBID:''}],[{...first,KCH:'OTHER'}],
+    [{...second,SKJS:''}], ...['SFCT','SFYM','SFXZXK','XKSM'].map(key=>[{...first,[key]:'1',SKJS:''}])]) {
+    const f=await labFixture(t,{open:false,labs:()=>response(rows)});
+    buttonsFor(f,'01').click();
+    chooseBackup(f,'02');
+    f.openBatch();
+    start(f);
+    await f.wait(()=>!f.by('#seu-enroll-button').disabled);
+    assert.deepEqual(f.sends,[]);
+    assert.equal(localPlan(f).tasks[0].current,'B09P000101');
+    assert.match(listText(f),/实验班/);
+  }
+});
 
 test('课表试排只影响当前预览，切换后仍按原顺序提交，未排课、冲突和打印同步更新', async t => {
   const f = await timetableFixture(t, saved({}, { isCyclic: false }), w => {

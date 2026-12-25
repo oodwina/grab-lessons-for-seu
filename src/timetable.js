@@ -2,6 +2,12 @@
 function timetableEntry(c, code) {
   const name = String(c.courseName || code);
   return {
+    ...(c.hasTest ? { lab: timetableEntry({
+      courseNo: c.courseNo, courseName: name + '（实验）', sequence: core.labSequence(c),
+      teacherName: c.lab?.teacherName, campus: c.campus, meetings: c.lab?.meetings,
+      location: c.lab?.location || '实验时间待定',
+    }, code) } : {}),
+    code,
     number: c.courseNo || c.number || code, section: c.sequence || c.section,
     name: c.projectName && !name.includes(c.projectName) ? name + ' · ' + c.projectName : name,
     teacher: c.teacherName, location: c.location, campus: c.campus, credits: c.credits, hours: c.hours,
@@ -53,7 +59,7 @@ function timetableSessions(courses) {
     });
   }
 
-  for (const course of courses) {
+  for (const course of courses.flatMap(c => c.lab ? [c, c.lab] : [c])) {
     const rows = Array.isArray(course.meetings) && course.meetings.length
       ? course.meetings : readLocation(course.location);
     let missing = !rows.length;
@@ -104,16 +110,16 @@ function timetableConflicts(sessions, week = 0) {
 // Cache only the last displayed schedule, independent of request status changes.
 let lastSchedule;
 function currentTimetableWarning(codes, dict) {
-  if (codes.length < 2) {
+  if (codes.length < 2 && !dict[codes[0]]?.hasTest) {
     lastSchedule = null;
     return '';
   }
   const previous = lastSchedule?.items;
   if (previous?.length === codes.length && codes.every((code, i) => {
     const old = previous[i], c = dict[code];
-    return old.course === c && old.meetings === c.meetings && old.location === c.location;
+    return old.course === c && old.meetings === c.meetings && old.location === c.location && old.lab === c.lab;
   })) return lastSchedule.warning;
-  const items = codes.map(code => ({ course: dict[code], meetings: dict[code].meetings, location: dict[code].location }));
+  const items = codes.map(code => ({ course: dict[code], meetings: dict[code].meetings, location: dict[code].location, lab: dict[code].lab }));
   const { sessions } = timetableSessions(codes.map(code => timetableEntry(dict[code], code)));
   const { details } = timetableConflicts(sessions);
   const warning = details.length ? '当前班有 ' + details.length + ' 处时间冲突\n' + details[0] +
@@ -243,7 +249,7 @@ function renderTimetable(doc, api, term) {
       const select = add(label, 'select');
       options.forEach((c, i) => {
         const priority = (i ? '备选 ' + i : '首选') + (i === current ? '（当前）' : '');
-        const desc = [priority, c.number, c.name, c.section && c.section + ' 班', c.teacher];
+        const desc = [priority, c.number, c.name, c.section && c.section + ' 班', c.teacher, c.lab && '实验 ' + c.lab.section];
         add(select, 'option', desc.filter(Boolean).join(' · ')).value = i;
       });
       select.selectedIndex = options.indexOf(courses[index]);
@@ -298,7 +304,7 @@ function renderTimetable(doc, api, term) {
   }
   function draw() {
     const week = Number(picker.value);
-    const selected = new Set(courses);
+    const selected = new Set(courses.flatMap(c => c.lab ? [c, c.lab] : [c]));
     const changed = tasks.some((t, i) => courses[i] !== t.options[t.current]);
     subtitle.textContent = [term, picker.selectedOptions[0].textContent, '待选 ' + courses.length + ' 门',
       changed ? '含试排班级，未改动抢课顺序' : '仅供模拟', editor.dirty() && '含未保存的修改'].filter(Boolean).join(' · ');

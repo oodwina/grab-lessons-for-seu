@@ -12,12 +12,13 @@ const timetablePlan = read('src/timetable-plan.js');
 const capacity = read('src/capacity.js').split("if (typeof module !== 'undefined'")[0];
 const core = read('src/seu-core.js').split("if (typeof module !== 'undefined'")[0];
 const backupUI = read('src/backup-ui.js');
+const labUI = read('src/lab-ui.js');
 const runtime = read('src/compat-runtime.js');
 let output = `// ==UserScript==
 // @name        东南大学选课助手（稳定版）
 // @namespace   http://tampermonkey.net/
 // @version     ${release}
-// @description 在模拟课表中管理待选、批量排序备选、按周查冲突。仅本次选课直接返回明确满员提示时递补，结果不明自动核实。
+// @description 理论班绑定实验班，按组递补。支持模拟课表、备选排序、冲突提示和队列结果核实。
 // @author      ${author}
 // @license     MIT
 // @match       https://newxk.urp.seu.edu.cn/xsxk/elective/grablessons*
@@ -44,7 +45,7 @@ let output = `// ==UserScript==
   const plan = new core.CoursePlan(enrollDict);
   const defaultSettings = {
     savedCourseCodes: '',
-    mode: {isAsync: false, isCyclic: true, isGrouped: false, groupSize: 3, cycleCount: -1, enableSearch: true},
+    mode: {isAsync: false, isCyclic: true, isGrouped: false, groupSize: 3, enableSearch: true},
     interval: {sync: {single: 1000, group: 1000}, async: {single: 1000, group: 1000}},
     search: {pageSize: 20, pageDelay: 1000}, announcement: {hasRead: false}
   };
@@ -58,6 +59,7 @@ ${timetablePlan}
 ${timetableEditor}
 ${ui}
 ${backupUI}
+${labUI}
 ${runtime}
 })();
 `;

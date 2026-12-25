@@ -36,8 +36,9 @@ async function preview(run, config = {}) {
     assert.match(el('meta[http-equiv]').content, /connect-src 'none'/);
     assert.equal(w.document.querySelectorAll('script[src], iframe, img').length, 0);
     assert.equal(w.document.querySelectorAll('.add-course-button').length, config.group === 'PAIR' ? 4 : 3);
+    if (config.labFull) click('#labFull');
     click('#preset');
-    assert.equal(actions.state().tasks[0].codes.length, config.group ? 2 : 3);
+    assert.equal(actions.state().tasks[0].codes.length, config.group && config.group !== 'LAB' ? 2 : 3);
     if (config.once) {
       click('#seu-settings-stop-button');
       click('#single-cycle');
@@ -52,6 +53,70 @@ async function preview(run, config = {}) {
     assert.deepEqual(errors, []);
   } finally { w.close(); }
 }
+test('实验班名单持续满员时仍按 A B C A B C A 提交组合，成功即停', async () => {
+  await preview(async ({ el, click, state, reply, waitFor }) => {
+    const pairs = ['01 + 实验 01S02','02 + 实验 01S01','03 + 实验 01S02'];
+    for (const pair of pairs) {
+      await waitFor(() => el('#seu-lab-picker'));
+      const seq = pair.slice(-5);
+      click('[data-sequence="' + seq + '"]');
+      assert.equal(el('.seu-lab-confirm').disabled,false);
+      assert.match(el('.seu-lab-choice').textContent,/容量不足/);
+      click('.seu-lab-confirm');
+      await sleep(5);
+    }
+    click('#seu-enroll-button');
+    for (let i=0;i<7;i++) {
+      const pair = pairs[i%3];
+      await waitFor(() => el('#result').textContent.includes('R00'+(i+1)));
+      assert.ok(el('#result').textContent.includes('理论 ' + pair));
+      assert.equal(state().tasks[0].current,'B6210061'+pair.slice(0,2));
+      assert.equal(el('#activeRequest').options.length,1);
+      reply(i === 6 ? 'success' : i%2 ? 'full' : 'labFull');
+    }
+    await waitFor(() => state().tasks.length === 0 && !el('#seu-enroll-button').disabled);
+    assert.match(el('#counts').textContent,/模拟提交 7 次/);
+  },{group:'LAB', previewOnly:true, labFull:true});
+});
+
+test('实验班随理论班递补，试排的教师与时间同步切换，实验班不占任务或备选位', async () => {
+  await preview(async ({ w, el, click, state, reply, waitFor }) => {
+    for (const seq of ['01','02','03']) {
+      await waitFor(() => el('#seu-lab-picker'));
+      assert.match(el('#seu-lab-picker').textContent, new RegExp('理论班 ' + seq));
+      assert.match(el('#seu-lab-picker').textContent, /星期五.*6-9节/);
+      if (seq === '01') click('[data-sequence="01S02"]');
+      click('.seu-lab-confirm');
+      await sleep(5);
+    }
+    assert.equal(state().tasks.length,1);
+    assert.equal(state().enrollDict.B621006101.lab.sequence,'01S02');
+    assert.equal(state().alternates.B621006102.lab.sequence,'01S01');
+    assert.doesNotMatch(JSON.stringify(state()),/-lab-|secretVal|testClazzId/);
+    const pop = new JSDOM('').window;
+    w.open = () => pop;
+    try {
+      click('#seu-timetable-button');
+      const trial = pop.document.querySelector('.trials select');
+      assert.equal(trial.options.length,3);
+      const grid = pop.document.querySelector('.grid');
+      assert.match(grid.textContent,/实验）-01S02[\s\S]*林助教/);
+      trial.value='1';
+      trial.dispatchEvent(new pop.Event('change'));
+      assert.match(grid.textContent,/实验）-01S01[\s\S]*宋老师/);
+      assert.doesNotMatch(grid.textContent,/01S02/);
+    } finally { pop.close(); }
+    click('#seu-enroll-button');
+    await waitFor(() => el('#result').textContent.includes('理论 01 + 实验 01S02'));
+    reply('conflict');
+    await waitFor(() => el('#result').textContent.includes('R002'));
+    assert.match(el('#result').textContent,/理论 01 \+ 实验 01S02/);
+    reply('full');
+    await waitFor(() => el('#result').textContent.includes('理论 02 + 实验 01S01'));
+    reply('success');
+    await waitFor(() => state().tasks.length === 0);
+  },{group:'LAB', previewOnly:true});
+});
 test('离线课表两组四种组合按周更新页内冲突，试排不弹窗、不改队列、不发请求', async () => {
   await preview(async ({ w, el, click, state }) => {
     const old = state();
